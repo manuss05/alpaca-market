@@ -1,8 +1,87 @@
-# Entornos virtuales
-.venv/
-__pycache__/
+# =============================================================================
+# 1. Credenciales, Secretos y Variables de Entorno (NUNCA subir a GitHub)
+# =============================================================================
 .env
-.vscode/
+.env.*
+!.env.example
+*.pem
+*.key
+credentials.json
+token.json
+client_secret*.json
+
+# =============================================================================
+# 2. Entornos Virtuales de Python
+# =============================================================================
+.venv/
+venv/
+env/
+ENV/
+.conda/
+
+# =============================================================================
+# 3. Cachés de Python, Testing, Tipado y Empaquetado
+# =============================================================================
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+build/
+dist/
+*.egg-info/
+.ipynb_checkpoints/
+
+# =============================================================================
+# 4. Bases de Datos Locales SQLite y Modelos ML Entrenados (Regenerables)
+# =============================================================================
+*.db
+*.sqlite
+*.sqlite3
+*.db-wal
+*.db-shm
+*.db-journal
+data/models/
+*.joblib
+*.pkl
+*.pickle
+
+# =============================================================================
+# 5. Informes Generados, Hojas de Datos Pesadas y Logs Locales
+# =============================================================================
+reports/
 *.xlsx
+*.xls
 *.csv
-venv
+*.pdf
+*.log
+tmp/
+temp/
+
+# Excepción: conservar las plantillas ligeras de prueba requeridas por pytest
+!data/cartera_ejemplo.xlsx
+!data/known_scenario.xlsx
+!tests/**/*.xlsx
+!tests/**/*.csv
+
+# =============================================================================
+# 6. Metadatos de Agentes de IA, IDEs y Sistema Operativo
+# =============================================================================
+.agents/
+.claude/
+.cursor/
+ORIGINAL_REQUEST.md
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+Desktop.ini
