@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1E3A8A"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <linearGradient id="barBlue" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#60A5FA"/>
+      <stop offset="100%" stop-color="#2563EB"/>
+    </linearGradient>
+    <linearGradient id="barGreen" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#34D399"/>
+      <stop offset="100%" stop-color="#059669"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Escudo / Squircle de alto contraste tanto en fondo claro como oscuro -->
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#bgGrad)" stroke="#38BDF8" stroke-width="2" stroke-opacity="0.55"/>
+
+  <!-- Velas bursátiles estilizadas -->
+  <line x1="17" y1="30" x2="17" y2="50" stroke="#60A5FA" stroke-width="2" stroke-linecap="round"/>
+  <rect x="13" y="35" width="8" height="11" rx="2" fill="url(#barBlue)"/>
+
+  <line x1="31" y1="22" x2="31" y2="46" stroke="#60A5FA" stroke-width="2" stroke-linecap="round"/>
+  <rect x="27" y="27" width="8" height="14" rx="2" fill="url(#barBlue)"/>
+
+  <line x1="45" y1="13" x2="45" y2="41" stroke="#34D399" stroke-width="2" stroke-linecap="round"/>
+  <rect x="41" y="18" width="8" height="17" rx="2" fill="url(#barGreen)"/>
+
+  <!-- Trazo neuronal ML predictivo ascendente con nodos -->
+  <path d="M 12 44 Q 24 38, 31 29 T 51 14" fill="none" stroke="#F8FAFC" stroke-width="2.6" stroke-linecap="round"/>
+  <circle cx="17" cy="41" r="2.8" fill="#7DD3FC" stroke="#0F172A" stroke-width="1.2"/>
+  <circle cx="31" cy="29" r="3.0" fill="#7DD3FC" stroke="#0F172A" stroke-width="1.2"/>
+  <circle cx="51" cy="14" r="4.0" fill="#34D399" stroke="#FFFFFF" stroke-width="1.5"/>
+</svg>

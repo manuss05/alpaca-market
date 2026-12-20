@@ -23,6 +23,7 @@ import json
 import logging
 from pathlib import Path
 import sqlite3
+import time
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
@@ -31,11 +32,14 @@ import pandas as pd
 from src.db.ml_repository import (
     ensure_ml_schema,
     get_all_weekly_trials_df,
+    get_parallel_carryover_positions_df,
     get_trial_positions_df,
     save_ml_model_runs,
+    save_parallel_surveillance_logs,
     save_surveillance_logs,
     save_weekly_recommendations,
     upsert_alpaca_paper_order,
+    upsert_parallel_carryover_position,
     upsert_trial_position,
     upsert_weekly_trial,
 )
@@ -52,7 +56,9 @@ from src.ml.features import (
 from src.ml.models import (
     DEFAULT_MODEL_BUNDLE_PATH,
     MLTradingModelBundle,
+    estimate_parallel_exit_plan,
     evaluate_auto_exit_decision,
+    evaluate_friday_carryover_decision,
     evaluate_post_sale_audit,
     load_model_bundle,
     train_and_evaluate_all_models,
@@ -120,11 +126,13 @@ class WeeklyMLExperimentEngine:
         start_date: str = "2024-06-01",
         end_date: Optional[str] = None,
         offline: bool = False,
+        refresh_today: bool = False,
     ) -> int:
         """
         Descarga e inserta incrementalmente precios históricos diarios para todo el universo:
         - EE. UU. (USD $): vía Alpaca Market Data v2 (feed IEX).
         - Europa (EUR €) y tipo de cambio EUR/USD: vía Yahoo Finance (`yfinance`) en lote.
+        Si `refresh_today=True`, vuelve a consultar el último día aunque ya exista vela intradía parcial.
         """
         self.register_popular_universe_in_db()
         if offline:
@@ -145,10 +153,16 @@ class WeeklyMLExperimentEngine:
 
         inserted = 0
 
+        start_buffer = (datetime.date.fromisoformat(start_date[:10]) + datetime.timedelta(days=10)).isoformat()
+
         # 1. Sincronización EE. UU. vía Alpaca IEX
         if self.broker.is_configured:
-            need_full_us = [t for t in us_tickers if t not in coverage or coverage[t][0] > start_date]
-            need_inc_us = [t for t in us_tickers if t in coverage and coverage[t][0] <= start_date and coverage[t][1] < target_end]
+            need_full_us = [t for t in us_tickers if t not in coverage or coverage[t][0] > start_buffer]
+            need_inc_us = [
+                t for t in us_tickers
+                if t in coverage and coverage[t][0] <= start_buffer
+                and (coverage[t][1] < target_end or (refresh_today and coverage[t][1] <= target_end))
+            ]
 
             if need_full_us:
                 bars_full = self.broker.fetch_bulk_historical_bars(need_full_us, start_date=start_date, end_date=target_end)
@@ -156,14 +170,23 @@ class WeeklyMLExperimentEngine:
 
             if need_inc_us:
                 min_max_d = min(coverage[t][1] for t in need_inc_us)
-                inc_start = (datetime.date.fromisoformat(min_max_d) + datetime.timedelta(days=1)).isoformat()
+                if refresh_today and min_max_d == target_end:
+                    inc_start = target_end
+                else:
+                    inc_start = (datetime.date.fromisoformat(min_max_d) + datetime.timedelta(days=1)).isoformat()
+                    if refresh_today and inc_start > target_end:
+                        inc_start = target_end
                 if inc_start <= target_end:
                     bars_inc = self.broker.fetch_bulk_historical_bars(need_inc_us, start_date=inc_start, end_date=target_end)
                     inserted += insert_daily_prices(bars_inc, conn)
 
         # 2. Sincronización Mercados Europeos (EUR €) + Tipo de Cambio EUR/USD vía Yahoo Finance
-        need_full_eu = [t for t in eu_tickers if t not in coverage or coverage[t][0] > start_date]
-        need_inc_eu = [t for t in eu_tickers if t in coverage and coverage[t][0] <= start_date and coverage[t][1] < target_end]
+        need_full_eu = [t for t in eu_tickers if t not in coverage or coverage[t][0] > start_buffer]
+        need_inc_eu = [
+            t for t in eu_tickers
+            if t in coverage and coverage[t][0] <= start_buffer
+            and (coverage[t][1] < target_end or (refresh_today and coverage[t][1] <= target_end))
+        ]
 
         inserted += self._sync_europe_and_fx_yfinance(
             conn=conn,
@@ -172,6 +195,7 @@ class WeeklyMLExperimentEngine:
             coverage=coverage,
             start_date=start_date,
             end_date=target_end,
+            refresh_today=refresh_today,
         )
 
         return inserted
@@ -184,6 +208,7 @@ class WeeklyMLExperimentEngine:
         coverage: Dict[str, Tuple[str, str]],
         start_date: str,
         end_date: str,
+        refresh_today: bool = False,
     ) -> int:
         """Descarga en bloque cotizaciones europeas en Euros (€) y par EURUSD=X mediante yfinance."""
         try:
@@ -199,7 +224,12 @@ class WeeklyMLExperimentEngine:
             batches_to_fetch.append((full_tickers + ["EURUSD=X"], start_date))
         elif inc_tickers:
             min_max_eu = min(coverage[t][1] for t in inc_tickers)
-            inc_start = (datetime.date.fromisoformat(min_max_eu) + datetime.timedelta(days=1)).isoformat()
+            if refresh_today and min_max_eu == end_date:
+                inc_start = end_date
+            else:
+                inc_start = (datetime.date.fromisoformat(min_max_eu) + datetime.timedelta(days=1)).isoformat()
+                if refresh_today and inc_start > end_date:
+                    inc_start = end_date
             if inc_start <= end_date:
                 batches_to_fetch.append((inc_tickers + ["EURUSD=X"], inc_start))
         else:
@@ -354,6 +384,12 @@ class WeeklyMLExperimentEngine:
             return []
 
         selected_weeks = valid_weeks.tail(num_weeks).reset_index(drop=True)
+        existing_df = get_all_weekly_trials_df(self.db_path)
+        alpaca_paper_weeks = (
+            set(existing_df[existing_df["execution_mode"] == "ALPACA_PAPER"]["week_code"].tolist())
+            if not existing_df.empty
+            else set()
+        )
         created_trial_ids: List[int] = []
         current_bundle: Optional[MLTradingModelBundle] = None
 
@@ -367,6 +403,8 @@ class WeeklyMLExperimentEngine:
 
         for w_idx, w_row in selected_weeks.iterrows():
             week_code = str(w_row["week_code"])
+            if week_code in alpaca_paper_weeks:
+                continue
             _, monday_iso, friday_iso = iso_week_code_from_date(str(w_row["min_date"]))
             cutoff_before_monday = (datetime.date.fromisoformat(monday_iso) - datetime.timedelta(days=1)).isoformat()
 
@@ -495,49 +533,81 @@ class WeeklyMLExperimentEngine:
                             }
                         )
                         is_last_day = d_idx == (n_sess - 1)
-                        decision = evaluate_auto_exit_decision(state, current_bundle, is_friday_close=is_last_day)
+                        carried_to_parallel_flag = False
+                        carry_reason_str = ""
+                        if is_last_day:
+                            should_carry, c_reason, c_meta = evaluate_friday_carryover_decision(state, current_bundle)
+                            if should_carry:
+                                carried_to_parallel_flag = True
+                                carry_reason_str = c_reason
+                                sold = True
+                                exit_date = b_date
+                                exit_price = b_close
+                                exit_reason_code = "CARRYOVER_TO_PARALLEL"
+                                exit_reason_detail = c_reason
+                                exit_ml_prob = c_meta["ml_sell_prob"]
+                                exit_idx_in_week = d_idx
+                                pos_daily_events.append(
+                                    {
+                                        "date": b_date,
+                                        "day_index": d_idx + 1,
+                                        "phase": "AUTO_EXIT",
+                                        "open_price": b_open,
+                                        "high_price": b_high,
+                                        "low_price": b_low,
+                                        "close_price": b_close,
+                                        "return_from_entry_pct": round(ret_from_entry, 4),
+                                        "delta_vs_exit_pct": 0.0,
+                                        "ml_sell_prob": exit_ml_prob,
+                                        "action_taken": "TRANSFER_PARALLEL",
+                                        "notes": f"Traspasada a Cartera Paralela: {c_reason}",
+                                    }
+                                )
 
-                        if decision.should_sell:
-                            sold = True
-                            exit_date = b_date
-                            exit_price = b_close
-                            exit_reason_code = decision.reason_code
-                            exit_reason_detail = decision.reason_detail
-                            exit_ml_prob = decision.ml_sell_probability
-                            exit_idx_in_week = d_idx
-                            pos_daily_events.append(
-                                {
-                                    "date": b_date,
-                                    "day_index": d_idx + 1,
-                                    "phase": "AUTO_EXIT",
-                                    "open_price": b_open,
-                                    "high_price": b_high,
-                                    "low_price": b_low,
-                                    "close_price": b_close,
-                                    "return_from_entry_pct": round(ret_from_entry, 4),
-                                    "delta_vs_exit_pct": 0.0,
-                                    "ml_sell_prob": decision.ml_sell_probability,
-                                    "action_taken": "FORCE_SELL_FRI" if is_last_day and decision.reason_code == "FRIDAY_CLOSE" else "AUTO_SELL",
-                                    "notes": decision.reason_detail,
-                                }
-                            )
-                        else:
-                            pos_daily_events.append(
-                                {
-                                    "date": b_date,
-                                    "day_index": d_idx + 1,
-                                    "phase": "HOLDING",
-                                    "open_price": b_open,
-                                    "high_price": b_high,
-                                    "low_price": b_low,
-                                    "close_price": b_close,
-                                    "return_from_entry_pct": round(ret_from_entry, 4),
-                                    "delta_vs_exit_pct": None,
-                                    "ml_sell_prob": decision.ml_sell_probability,
-                                    "action_taken": "BUY_AND_HOLD" if d_idx == 0 else "HOLD",
-                                    "notes": decision.reason_detail,
-                                }
-                            )
+                        if not sold:
+                            decision = evaluate_auto_exit_decision(state, current_bundle, is_friday_close=is_last_day)
+
+                            if decision.should_sell:
+                                sold = True
+                                exit_date = b_date
+                                exit_price = b_close
+                                exit_reason_code = decision.reason_code
+                                exit_reason_detail = decision.reason_detail
+                                exit_ml_prob = decision.ml_sell_probability
+                                exit_idx_in_week = d_idx
+                                pos_daily_events.append(
+                                    {
+                                        "date": b_date,
+                                        "day_index": d_idx + 1,
+                                        "phase": "AUTO_EXIT",
+                                        "open_price": b_open,
+                                        "high_price": b_high,
+                                        "low_price": b_low,
+                                        "close_price": b_close,
+                                        "return_from_entry_pct": round(ret_from_entry, 4),
+                                        "delta_vs_exit_pct": 0.0,
+                                        "ml_sell_prob": decision.ml_sell_probability,
+                                        "action_taken": "FORCE_SELL_FRI" if is_last_day and decision.reason_code == "FRIDAY_CLOSE" else "AUTO_SELL",
+                                        "notes": decision.reason_detail,
+                                    }
+                                )
+                            else:
+                                pos_daily_events.append(
+                                    {
+                                        "date": b_date,
+                                        "day_index": d_idx + 1,
+                                        "phase": "HOLDING",
+                                        "open_price": b_open,
+                                        "high_price": b_high,
+                                        "low_price": b_low,
+                                        "close_price": b_close,
+                                        "return_from_entry_pct": round(ret_from_entry, 4),
+                                        "delta_vs_exit_pct": None,
+                                        "ml_sell_prob": decision.ml_sell_probability,
+                                        "action_taken": "BUY_AND_HOLD" if d_idx == 0 else "HOLD",
+                                        "notes": decision.reason_detail,
+                                    }
+                                )
                     else:
                         # YA VENDIDA: sigue vigilando la acción el resto de la semana (Lun-Vie)
                         delta_vs_exit = ((b_close - exit_price) / exit_price) * 100.0 if exit_price > 0 else 0.0
@@ -621,7 +691,15 @@ class WeeklyMLExperimentEngine:
                     "rel_strength_spy_5d": round(float(entry_row0.get("rel_strength_spy_5d", 0.0) or 0.0), 2),
                 }
 
-                pos_status = "CLOSED_AUDITED" if len(after_fri) >= 1 or exit_idx_in_week < n_sess - 1 else "SOLD_WATCHING"
+                pos_status = "CLOSED_AUDITED" if len(after_fri) >= 1 or exit_idx_in_week < n_sess - 1 or exit_reason_code == "CARRYOVER_TO_PARALLEL" else "SOLD_WATCHING"
+                is_carried = exit_reason_code == "CARRYOVER_TO_PARALLEL"
+                if is_carried:
+                    audit["exit_verdict_label"] = "PRORROGADA_PARALELA"
+                    audit["exit_audit_summary"] = (
+                        f"🔁 Mantenida tras el viernes en Cartera Paralela (referencia viernes ${friday_close_px:.2f}, "
+                        f"{audit['realized_return_pct']:+.2f}%). {exit_reason_detail}"
+                    )
+
                 pos_record = {
                     "trial_id": trial_id,
                     "week_code": week_code,
@@ -645,9 +723,30 @@ class WeeklyMLExperimentEngine:
                     "ml_exit_probability": exit_ml_prob,
                     "current_price": float(after_fri.iloc[-1]["close"]) if not after_fri.empty else friday_close_px,
                     "entry_features_json": entry_feat_snapshot,
+                    "carried_over_to_parallel": 1 if is_carried else 0,
                     **audit,
                 }
                 position_id = upsert_trial_position(pos_record, self.db_path)
+
+                if is_carried:
+                    carry_id = self._simulate_historical_parallel_carryover(
+                        trial_id=trial_id,
+                        position_id=position_id,
+                        week_code=week_code,
+                        asset=pick.asset,
+                        shares=shares,
+                        entry_date=entry_date,
+                        entry_price=entry_price,
+                        friday_date=last_week_date,
+                        friday_price=friday_close_px,
+                        invested_usd=pick.invested_usd,
+                        carry_reason=exit_reason_detail,
+                        full_tkr_df=full_tkr_df,
+                        bundle=current_bundle,
+                        max_hold_days=15,
+                    )
+                    pos_record["parallel_carry_id"] = carry_id
+                    upsert_trial_position(pos_record, self.db_path)
 
                 for ev in pos_daily_events:
                     ev["position_id"] = position_id
@@ -699,6 +798,261 @@ class WeeklyMLExperimentEngine:
             created_trial_ids.append(trial_id)
 
         return created_trial_ids
+
+    def _simulate_historical_parallel_carryover(
+        self,
+        trial_id: int,
+        position_id: int,
+        week_code: str,
+        asset: Any,
+        shares: float,
+        entry_date: str,
+        entry_price: float,
+        friday_date: str,
+        friday_price: float,
+        invested_usd: float,
+        carry_reason: str,
+        full_tkr_df: pd.DataFrame,
+        bundle: Optional[MLTradingModelBundle],
+        max_hold_days: int = 15,
+    ) -> int:
+        """
+        Simula en modo Walk-Forward la evolución diaria de una acción mantenida tras el viernes
+        dentro de la **Cartera Paralela**, estimando en cada sesión cuándo vender y auditando el resultado.
+        """
+        future_bars = full_tkr_df[full_tkr_df["date"] > friday_date].reset_index(drop=True)
+        fri_row = full_tkr_df[full_tkr_df["date"] == friday_date]
+        init_state = fri_row.iloc[-1].to_dict() if not fri_row.empty else {"sector": asset.sector}
+
+        init_plan = estimate_parallel_exit_plan(
+            state_row=init_state,
+            bundle=bundle,
+            current_date_iso=friday_date,
+            current_price=friday_price,
+            original_entry_price=entry_price,
+            friday_transfer_price=friday_price,
+            peak_price=friday_price,
+            days_in_parallel=0,
+            max_hold_days=max_hold_days,
+        )
+
+        # Si no hay barras futuras aún (ej. viernes recién cerrado), queda abierta en HOLDING_PARALLEL
+        if future_bars.empty:
+            tot_pnl = round((friday_price - entry_price) * shares, 2)
+            tot_ret = round(((friday_price - entry_price) / entry_price) * 100.0, 4) if entry_price > 0 else 0.0
+            return upsert_parallel_carryover_position(
+                {
+                    "origin_trial_id": trial_id,
+                    "origin_position_id": position_id,
+                    "origin_week_code": week_code,
+                    "ticker": asset.ticker,
+                    "asset_name": asset.name,
+                    "asset_type": asset.asset_type,
+                    "sector": asset.sector,
+                    "execution_mode": "WALK_FORWARD_SIM",
+                    "status": "HOLDING_PARALLEL",
+                    "shares": shares,
+                    "original_entry_date": entry_date,
+                    "original_entry_price": entry_price,
+                    "friday_transfer_date": friday_date,
+                    "friday_transfer_price": friday_price,
+                    "invested_usd": invested_usd,
+                    "current_price": friday_price,
+                    "peak_price": friday_price,
+                    "days_in_parallel": 0,
+                    "max_hold_days": max_hold_days,
+                    "carryover_reason": carry_reason,
+                    "ml_sell_now_prob": init_plan["ml_sell_now_prob"],
+                    "ml_next_5d_return_est_pct": init_plan["ml_next_5d_return_est_pct"],
+                    "ml_next_5d_win_prob": init_plan["ml_next_5d_win_prob"],
+                    "estimated_days_to_sell": init_plan["estimated_days_to_sell"],
+                    "estimated_sell_date": init_plan["estimated_sell_date"],
+                    "estimated_target_sell_price": init_plan["estimated_target_sell_price"],
+                    "dynamic_trailing_stop_price": init_plan["dynamic_trailing_stop_price"],
+                    "sell_guidance_label": init_plan["sell_guidance_label"],
+                    "sell_guidance_detail": init_plan["sell_guidance_detail"],
+                    "total_pnl_usd": tot_pnl,
+                    "total_return_pct": tot_ret,
+                    "extra_pnl_vs_friday_usd": 0.0,
+                    "extra_return_vs_friday_pct": 0.0,
+                },
+                self.db_path,
+            )
+
+        peak_px = friday_price
+        sold = False
+        exit_idx = -1
+        exit_dt = None
+        exit_px = None
+        exit_code = None
+        exit_det = None
+        last_plan = init_plan
+        last_px = friday_price
+        days_held = 0
+        p_logs: List[Dict[str, Any]] = []
+
+        horizon_bars = future_bars.head(max_hold_days + 5)
+        for idx, (_, bar) in enumerate(horizon_bars.iterrows()):
+            b_date = str(bar["date"])
+            b_close = float(bar["close"])
+            b_high = float(bar["high"])
+
+            if not sold:
+                days_held = idx + 1
+                peak_px = max(peak_px, b_high, b_close)
+                last_px = b_close
+                plan = estimate_parallel_exit_plan(
+                    state_row=bar.to_dict(),
+                    bundle=bundle,
+                    current_date_iso=b_date,
+                    current_price=b_close,
+                    original_entry_price=entry_price,
+                    friday_transfer_price=friday_price,
+                    peak_price=peak_px,
+                    days_in_parallel=days_held,
+                    max_hold_days=max_hold_days,
+                )
+                last_plan = plan
+                ret_fri = ((b_close - friday_price) / friday_price) * 100.0 if friday_price > 0 else 0.0
+
+                if plan["should_sell_now"]:
+                    sold = True
+                    exit_idx = idx
+                    exit_dt = b_date
+                    exit_px = b_close
+                    exit_code = plan["exit_reason_code"]
+                    exit_det = plan["exit_reason_detail"]
+                    p_logs.append(
+                        {
+                            "date": b_date,
+                            "day_in_parallel": days_held,
+                            "phase": "PARALLEL_EXIT",
+                            "close_price": b_close,
+                            "estimated_target_price": plan["estimated_target_sell_price"],
+                            "trailing_stop_price": plan["dynamic_trailing_stop_price"],
+                            "ml_sell_prob": plan["ml_sell_now_prob"],
+                            "estimated_days_left": 0,
+                            "return_from_friday_pct": round(ret_fri, 4),
+                            "action_taken": "PARALLEL_AUTO_SELL",
+                            "notes": exit_det,
+                        }
+                    )
+                else:
+                    p_logs.append(
+                        {
+                            "date": b_date,
+                            "day_in_parallel": days_held,
+                            "phase": "HOLDING_PARALLEL",
+                            "close_price": b_close,
+                            "estimated_target_price": plan["estimated_target_sell_price"],
+                            "trailing_stop_price": plan["dynamic_trailing_stop_price"],
+                            "ml_sell_prob": plan["ml_sell_now_prob"],
+                            "estimated_days_left": plan["estimated_days_to_sell"],
+                            "return_from_friday_pct": round(ret_fri, 4),
+                            "action_taken": "HOLD_PARALLEL",
+                            "notes": plan["sell_guidance_detail"],
+                        }
+                    )
+            else:
+                # Vigilancia post-venta de la Cartera Paralela (hasta +5 días tras su venta)
+                if idx - exit_idx <= 5:
+                    ret_fri = ((b_close - friday_price) / friday_price) * 100.0 if friday_price > 0 else 0.0
+                    delta_ex = ((b_close - float(exit_px)) / float(exit_px)) * 100.0 if exit_px else 0.0
+                    p_logs.append(
+                        {
+                            "date": b_date,
+                            "day_in_parallel": idx + 1,
+                            "phase": "PARALLEL_POST_SALE",
+                            "close_price": b_close,
+                            "estimated_target_price": None,
+                            "trailing_stop_price": None,
+                            "ml_sell_prob": None,
+                            "estimated_days_left": None,
+                            "return_from_friday_pct": round(ret_fri, 4),
+                            "action_taken": "WATCH_PARALLEL_POST_SALE",
+                            "notes": f"Vigilancia tras venta paralela: {delta_ex:+.2f}% vs venta (${float(exit_px):.2f}).",
+                        }
+                    )
+
+        ref_px = float(exit_px) if sold and exit_px is not None else last_px
+        tot_pnl = round((ref_px - entry_price) * shares, 2)
+        tot_ret = round(((ref_px - entry_price) / entry_price) * 100.0, 4) if entry_price > 0 else 0.0
+        extra_pnl = round((ref_px - friday_price) * shares, 2)
+        extra_ret = round(((ref_px - friday_price) / friday_price) * 100.0, 4) if friday_price > 0 else 0.0
+
+        ps_high, ps_low, was_acc, audit_txt = None, None, None, ""
+        if sold and exit_px is not None:
+            after_sell = horizon_bars.iloc[exit_idx + 1 : exit_idx + 6]
+            if not after_sell.empty:
+                ps_high = round(float(after_sell["high"].max()), 4)
+                ps_low = round(float(after_sell["low"].min()), 4)
+                ps_end = float(after_sell.iloc[-1]["close"])
+                was_acc = 1 if (exit_px >= ps_end * 0.995 or extra_ret >= 1.0) else 0
+                audit_txt = (
+                    f"{'✅ Venta paralela acertada' if was_acc else '⏳ Venta paralela mejorable'}: "
+                    f"vendida a ${exit_px:.2f} ({extra_pnl:+.2f} $ / {extra_ret:+.2f}% extra sobre el viernes ${friday_price:.2f}); "
+                    f"rango posterior [${ps_low:.2f}, ${ps_high:.2f}]."
+                )
+            else:
+                was_acc = 1 if extra_ret >= 0 else 0
+                audit_txt = f"Vendida en Cartera Paralela a ${exit_px:.2f} ({extra_pnl:+.2f} $ vs viernes)."
+            c_status = "CLOSED_AUDITED" if not after_sell.empty else "SOLD_WATCHING"
+        else:
+            c_status = "HOLDING_PARALLEL"
+            audit_txt = last_plan["sell_guidance_detail"]
+
+        carry_id = upsert_parallel_carryover_position(
+            {
+                "origin_trial_id": trial_id,
+                "origin_position_id": position_id,
+                "origin_week_code": week_code,
+                "ticker": asset.ticker,
+                "asset_name": asset.name,
+                "asset_type": asset.asset_type,
+                "sector": asset.sector,
+                "execution_mode": "WALK_FORWARD_SIM",
+                "status": c_status,
+                "shares": shares,
+                "original_entry_date": entry_date,
+                "original_entry_price": entry_price,
+                "friday_transfer_date": friday_date,
+                "friday_transfer_price": friday_price,
+                "invested_usd": invested_usd,
+                "current_price": ref_px,
+                "peak_price": peak_px,
+                "days_in_parallel": days_held,
+                "max_hold_days": max_hold_days,
+                "carryover_reason": carry_reason,
+                "ml_sell_now_prob": last_plan["ml_sell_now_prob"],
+                "ml_next_5d_return_est_pct": last_plan["ml_next_5d_return_est_pct"],
+                "ml_next_5d_win_prob": last_plan["ml_next_5d_win_prob"],
+                "estimated_days_to_sell": last_plan["estimated_days_to_sell"],
+                "estimated_sell_date": last_plan["estimated_sell_date"],
+                "estimated_target_sell_price": last_plan["estimated_target_sell_price"],
+                "dynamic_trailing_stop_price": last_plan["dynamic_trailing_stop_price"],
+                "sell_guidance_label": last_plan["sell_guidance_label"],
+                "sell_guidance_detail": last_plan["sell_guidance_detail"],
+                "exit_date": exit_dt,
+                "exit_price": exit_px,
+                "exit_reason_code": exit_code,
+                "exit_reason_detail": exit_det,
+                "total_pnl_usd": tot_pnl,
+                "total_return_pct": tot_ret,
+                "extra_pnl_vs_friday_usd": extra_pnl,
+                "extra_return_vs_friday_pct": extra_ret,
+                "post_sale_high_price": ps_high,
+                "post_sale_low_price": ps_low,
+                "was_parallel_exit_accurate": was_acc,
+                "parallel_audit_summary": audit_txt,
+            },
+            self.db_path,
+        )
+
+        for lg in p_logs:
+            lg["carry_id"] = carry_id
+            lg["ticker"] = asset.ticker
+        save_parallel_surveillance_logs(p_logs, self.db_path)
+        return carry_id
 
     def train_production_models_and_recommendations(
         self,
@@ -856,8 +1210,22 @@ class WeeklyMLExperimentEngine:
         )
 
         submitted_orders: List[Dict[str, Any]] = []
+        active_parallel_df = get_parallel_carryover_positions_df(status_filter="HOLDING_PARALLEL", db_path=self.db_path)
+        parallel_by_ticker = (
+            {str(r["ticker"]).upper(): r for _, r in active_parallel_df.iterrows()}
+            if not active_parallel_df.empty
+            else {}
+        )
+
         for pick in picks:
             tkr = pick.asset.ticker
+            overlap_row = parallel_by_ticker.get(tkr.upper())
+            overlap_note = (
+                f" [Coincidencia con Cartera Paralela: lote nuevo independiente de {pick.shares} tít. sumado sin afectar "
+                f"a los {overlap_row['shares']} tít. prorrogados de {overlap_row['origin_week_code']}]."
+                if overlap_row is not None
+                else ""
+            )
             alpaca_oid = None
             alpaca_ostatus = None
             pos_status = "OPEN"
@@ -901,7 +1269,7 @@ class WeeklyMLExperimentEngine:
                     "alpaca_buy_status": alpaca_ostatus or "SIMULATED_FILLED",
                     "current_price": pick.entry_price,
                     "exit_verdict_label": "ABIERTA",
-                    "exit_audit_summary": "Posición activa bajo vigilancia automática del motor ML (Lun-Vie).",
+                    "exit_audit_summary": f"Posición activa bajo vigilancia automática del motor ML (Lun-Vie).{overlap_note}",
                 },
                 self.db_path,
             )
@@ -966,32 +1334,50 @@ class WeeklyMLExperimentEngine:
            actualizar si la venta automática se realizó en el momento acertado.
         """
         today_iso = as_of_date or datetime.date.today().isoformat()
-        trials_df = get_all_weekly_trials_df(self.db_path)
-        if trials_df.empty:
-            return {"checked_trials": 0, "auto_sells": 0, "post_sale_updates": 0}
-
-        active_trials = trials_df[trials_df["status"].isin(["PENDING_OPEN", "ACTIVE", "SURVEILLANCE"])].copy()
-        if active_trials.empty:
-            return {"checked_trials": 0, "auto_sells": 0, "post_sale_updates": 0}
-
         can_paper = bool(use_alpaca_paper and self.broker.is_configured)
         prices_df = self.load_universe_prices_df()
         panel = compute_daily_feature_panel(prices_df) if not prices_df.empty else pd.DataFrame()
         bundle = load_model_bundle(self.model_bundle_path)
 
+        trials_df = get_all_weekly_trials_df(self.db_path)
+        active_trials = (
+            trials_df[trials_df["status"].isin(["PENDING_OPEN", "ACTIVE", "SURVEILLANCE"])].copy()
+            if not trials_df.empty
+            else pd.DataFrame()
+        )
+        parallel_df = get_parallel_carryover_positions_df(db_path=self.db_path)
+        active_parallel = (
+            parallel_df[parallel_df["status"].isin(["HOLDING_PARALLEL", "SOLD_WATCHING"])].copy()
+            if not parallel_df.empty
+            else pd.DataFrame()
+        )
+
+        if active_trials.empty and active_parallel.empty:
+            return {
+                "checked_trials": 0,
+                "auto_sells": 0,
+                "post_sale_updates": 0,
+                "carried_to_parallel": 0,
+                "parallel_sells": 0,
+            }
+
         live_quotes: Dict[str, float] = {}
         if can_paper:
             try:
-                all_pos = get_trial_positions_df(db_path=self.db_path)
-                watch_syms = sorted(
-                    all_pos[all_pos["trial_id"].isin(active_trials["trial_id"])]["ticker"].unique().tolist()
-                )
-                live_quotes = self.broker.get_latest_prices_bulk(watch_syms)
+                syms_set = set()
+                if not active_trials.empty:
+                    all_pos = get_trial_positions_df(db_path=self.db_path)
+                    syms_set.update(all_pos[all_pos["trial_id"].isin(active_trials["trial_id"])]["ticker"].unique().tolist())
+                if not active_parallel.empty:
+                    syms_set.update(active_parallel["ticker"].unique().tolist())
+                if syms_set:
+                    live_quotes = self.broker.get_latest_prices_bulk(sorted(syms_set))
             except Exception:
                 live_quotes = {}
 
         auto_sells = 0
         post_sale_updates = 0
+        carried_to_parallel = 0
 
         for _, t_row in active_trials.iterrows():
             tid = int(t_row["trial_id"])
@@ -1028,14 +1414,17 @@ class WeeklyMLExperimentEngine:
                 shares = float(p["shares"])
 
                 # 1. Sincronizar fill real de compra en Alpaca si estaba en PENDING_BUY
+                alpaca_b_status = p.get("alpaca_buy_status")
                 if p_status == "PENDING_BUY":
                     oid = p.get("alpaca_buy_order_id")
                     if can_paper and oid:
                         o_sync = self.broker.get_order_by_id(str(oid))
-                        if o_sync and o_sync.get("filled_avg_price"):
-                            entry_px = float(o_sync["filled_avg_price"])
-                            shares = float(o_sync.get("filled_qty") or shares)
-                            p_status = "OPEN"
+                        if o_sync:
+                            alpaca_b_status = o_sync.get("status") or alpaca_b_status
+                            if o_sync.get("filled_avg_price"):
+                                entry_px = float(o_sync["filled_avg_price"])
+                                shares = float(o_sync.get("filled_qty") or shares)
+                                p_status = "OPEN"
                             o_sync["trial_id"] = tid
                             o_sync["position_id"] = pid
                             o_sync["week_code"] = w_code
@@ -1073,6 +1462,140 @@ class WeeklyMLExperimentEngine:
                         }
                     )
                     is_fri_or_past = today_iso >= fri_d
+                    if is_fri_or_past:
+                        should_carry, c_reason, c_meta = evaluate_friday_carryover_decision(state, bundle)
+                        if should_carry:
+                            # Traspasar a Cartera Paralela SIN vender las acciones en Alpaca Paper
+                            plan = estimate_parallel_exit_plan(
+                                state_row=state,
+                                bundle=bundle,
+                                current_date_iso=fri_d,
+                                current_price=curr_px,
+                                original_entry_price=entry_px,
+                                friday_transfer_price=curr_px,
+                                peak_price=w_high,
+                                days_in_parallel=0,
+                                max_hold_days=15,
+                            )
+                            pnl_fri = round((curr_px - entry_px) * shares, 2)
+                            ret_fri = round(((curr_px - entry_px) / entry_px) * 100.0, 4) if entry_px > 0 else 0.0
+                            carry_id = upsert_parallel_carryover_position(
+                                {
+                                    "origin_trial_id": tid,
+                                    "origin_position_id": pid,
+                                    "origin_week_code": w_code,
+                                    "ticker": tkr,
+                                    "asset_name": p["asset_name"],
+                                    "asset_type": p["asset_type"],
+                                    "sector": p["sector"],
+                                    "execution_mode": t_row["execution_mode"],
+                                    "status": "HOLDING_PARALLEL",
+                                    "shares": shares,
+                                    "original_entry_date": p["entry_date"],
+                                    "original_entry_price": entry_px,
+                                    "friday_transfer_date": fri_d,
+                                    "friday_transfer_price": curr_px,
+                                    "invested_usd": round(entry_px * shares, 2),
+                                    "current_price": curr_px,
+                                    "peak_price": w_high,
+                                    "days_in_parallel": 0,
+                                    "max_hold_days": 15,
+                                    "carryover_reason": c_reason,
+                                    "ml_sell_now_prob": plan["ml_sell_now_prob"],
+                                    "ml_next_5d_return_est_pct": plan["ml_next_5d_return_est_pct"],
+                                    "ml_next_5d_win_prob": plan["ml_next_5d_win_prob"],
+                                    "estimated_days_to_sell": plan["estimated_days_to_sell"],
+                                    "estimated_sell_date": plan["estimated_sell_date"],
+                                    "estimated_target_sell_price": plan["estimated_target_sell_price"],
+                                    "dynamic_trailing_stop_price": plan["dynamic_trailing_stop_price"],
+                                    "sell_guidance_label": plan["sell_guidance_label"],
+                                    "sell_guidance_detail": plan["sell_guidance_detail"],
+                                    "total_pnl_usd": pnl_fri,
+                                    "total_return_pct": ret_fri,
+                                    "extra_pnl_vs_friday_usd": 0.0,
+                                    "extra_return_vs_friday_pct": 0.0,
+                                    "parallel_audit_summary": plan["sell_guidance_detail"],
+                                },
+                                self.db_path,
+                            )
+                            save_parallel_surveillance_logs(
+                                [
+                                    {
+                                        "carry_id": carry_id,
+                                        "ticker": tkr,
+                                        "date": fri_d,
+                                        "day_in_parallel": 0,
+                                        "phase": "HOLDING_PARALLEL",
+                                        "close_price": curr_px,
+                                        "estimated_target_price": plan["estimated_target_sell_price"],
+                                        "trailing_stop_price": plan["dynamic_trailing_stop_price"],
+                                        "ml_sell_prob": plan["ml_sell_now_prob"],
+                                        "estimated_days_left": plan["estimated_days_to_sell"],
+                                        "return_from_friday_pct": 0.0,
+                                        "action_taken": "TRANSFER_FROM_TRIAL",
+                                        "notes": c_reason,
+                                    }
+                                ],
+                                self.db_path,
+                            )
+                            p_upd = p.to_dict()
+                            p_upd.update(
+                                {
+                                    "status": "CLOSED_AUDITED",
+                                    "entry_price": entry_px,
+                                    "shares": shares,
+                                    "invested_usd": round(entry_px * shares, 2),
+                                    "alpaca_buy_status": alpaca_b_status,
+                                    "exit_date": fri_d,
+                                    "exit_timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                                    "exit_price": curr_px,
+                                    "exit_reason_code": "CARRYOVER_TO_PARALLEL",
+                                    "exit_reason_detail": c_reason,
+                                    "ml_exit_probability": c_meta["ml_sell_prob"],
+                                    "current_price": curr_px,
+                                    "realized_pnl_usd": pnl_fri,
+                                    "realized_return_pct": ret_fri,
+                                    "friday_close_price": curr_px,
+                                    "hold_to_friday_pnl_usd": pnl_fri,
+                                    "hold_to_friday_return_pct": ret_fri,
+                                    "was_exit_accurate": 1,
+                                    "exit_verdict_label": "PRORROGADA_PARALELA",
+                                    "exit_audit_summary": (
+                                        f"🔁 Mantenida tras el viernes en Cartera Paralela ({shares} tít. @ ${curr_px:.2f}, "
+                                        f"venta estimada {plan['estimated_sell_date']} / obj. ${plan['estimated_target_sell_price']:.2f})."
+                                    ),
+                                    "carried_over_to_parallel": 1,
+                                    "parallel_carry_id": carry_id,
+                                }
+                            )
+                            upsert_trial_position(p_upd, self.db_path)
+                            save_surveillance_logs(
+                                [
+                                    {
+                                        "position_id": pid,
+                                        "trial_id": tid,
+                                        "ticker": tkr,
+                                        "date": fri_d,
+                                        "day_index": d_elapsed,
+                                        "phase": "AUTO_EXIT",
+                                        "open_price": curr_px,
+                                        "high_price": curr_px,
+                                        "low_price": curr_px,
+                                        "close_price": curr_px,
+                                        "return_from_entry_pct": ret_fri,
+                                        "delta_vs_exit_pct": 0.0,
+                                        "ml_sell_prob": c_meta["ml_sell_prob"],
+                                        "action_taken": "TRANSFER_PARALLEL",
+                                        "notes": c_reason,
+                                    }
+                                ],
+                                self.db_path,
+                            )
+                            trial_realized += pnl_fri
+                            accurate_count += 1
+                            carried_to_parallel += 1
+                            continue
+
                     decision = evaluate_auto_exit_decision(state, bundle, is_friday_close=is_fri_or_past)
 
                     if decision.should_sell:
@@ -1083,7 +1606,7 @@ class WeeklyMLExperimentEngine:
                                 s_ord = self.broker.submit_paper_sell_order(
                                     symbol=tkr,
                                     qty=shares,
-                                    client_order_id=f"ml-{w_code}-{tkr}-sell",
+                                    client_order_id=f"ml-{w_code}-{tkr}-s-{int(time.time())%100000}",
                                 )
                                 sell_oid = s_ord["alpaca_order_id"]
                                 sell_ostatus = s_ord["status"]
@@ -1150,10 +1673,21 @@ class WeeklyMLExperimentEngine:
                         watching_count += 1
                         auto_sells += 1
                     else:
+                        latent_u = round((curr_px - entry_px) * shares, 2)
+                        latent_pct = round(((curr_px - entry_px) / entry_px) * 100.0, 4) if entry_px > 0 else 0.0
                         p_upd = p.to_dict()
                         p_upd["status"] = "OPEN"
                         p_upd["entry_price"] = entry_px
+                        p_upd["shares"] = shares
+                        p_upd["invested_usd"] = round(entry_px * shares, 2)
+                        p_upd["alpaca_buy_status"] = alpaca_b_status
                         p_upd["current_price"] = curr_px
+                        p_upd["realized_pnl_usd"] = latent_u
+                        p_upd["realized_return_pct"] = latent_pct
+                        p_upd["exit_audit_summary"] = (
+                            f"Posición abierta en Alpaca Paper: precio actual ${curr_px:.2f} "
+                            f"(P&L latente {latent_u:+.2f} $ / {latent_pct:+.2f}%). {decision.reason_detail}"
+                        )
                         upsert_trial_position(p_upd, self.db_path)
                         save_surveillance_logs(
                             [
@@ -1262,8 +1796,205 @@ class WeeklyMLExperimentEngine:
             )
             upsert_weekly_trial(t_upd, self.db_path)
 
+        parallel_sells = self._monitor_live_parallel_portfolio(
+            today_iso=today_iso,
+            panel=panel,
+            bundle=bundle,
+            live_quotes=live_quotes,
+            can_paper=can_paper,
+        )
+
         return {
             "checked_trials": int(len(active_trials)),
             "auto_sells": auto_sells,
             "post_sale_updates": post_sale_updates,
+            "carried_to_parallel": carried_to_parallel,
+            "parallel_sells": parallel_sells,
         }
+
+    def _monitor_live_parallel_portfolio(
+        self,
+        today_iso: str,
+        panel: pd.DataFrame,
+        bundle: Optional[MLTradingModelBundle],
+        live_quotes: Dict[str, float],
+        can_paper: bool,
+    ) -> int:
+        """
+        Actualiza diariamente las acciones en la **Cartera Paralela** (`HOLDING_PARALLEL`),
+        recalculando cuándo se deben vender (`estimated_sell_date`), su precio objetivo y stop,
+        y ejecutando la orden de venta por cantidad exacta (`shares`) cuando se activa la señal ML.
+        """
+        p_df = get_parallel_carryover_positions_df(db_path=self.db_path)
+        if p_df.empty:
+            return 0
+
+        live_sub = p_df[
+            (p_df["execution_mode"] != "WALK_FORWARD_SIM")
+            & (p_df["status"].isin(["HOLDING_PARALLEL", "SOLD_WATCHING"]))
+        ].copy()
+        if live_sub.empty:
+            return 0
+
+        parallel_sells = 0
+        for _, row in live_sub.iterrows():
+            cid = int(row["carry_id"])
+            tkr = str(row["ticker"])
+            shares = float(row["shares"])
+            orig_px = float(row["original_entry_price"])
+            fri_dt = str(row["friday_transfer_date"])
+            fri_px = float(row["friday_transfer_price"])
+
+            t_hist = panel[(panel["ticker"] == tkr) & (panel["date"] <= today_iso)] if not panel.empty else pd.DataFrame()
+            curr_px = live_quotes.get(tkr)
+            if not curr_px and not t_hist.empty:
+                curr_px = float(t_hist.iloc[-1]["close"])
+            if not curr_px:
+                curr_px = float(row["current_price"])
+
+            after_fri = t_hist[t_hist["date"] > fri_dt] if not t_hist.empty else pd.DataFrame()
+            days_in_par = len(after_fri)
+            if today_iso > fri_dt and (after_fri.empty or str(after_fri.iloc[-1]["date"]) < today_iso):
+                days_in_par += 1
+
+            if row["status"] == "HOLDING_PARALLEL":
+                hist_high = float(after_fri["high"].max()) if not after_fri.empty else curr_px
+                peak_px = max(float(row["peak_price"]), hist_high, curr_px)
+                state = t_hist.iloc[-1].to_dict() if not t_hist.empty else {"sector": row["sector"]}
+
+                plan = estimate_parallel_exit_plan(
+                    state_row=state,
+                    bundle=bundle,
+                    current_date_iso=today_iso,
+                    current_price=curr_px,
+                    original_entry_price=orig_px,
+                    friday_transfer_price=fri_px,
+                    peak_price=peak_px,
+                    days_in_parallel=days_in_par,
+                    max_hold_days=int(row["max_hold_days"] or 15),
+                )
+
+                upd = row.to_dict()
+                tot_pnl = round((curr_px - orig_px) * shares, 2)
+                tot_ret = round(((curr_px - orig_px) / orig_px) * 100.0, 4) if orig_px > 0 else 0.0
+                extra_pnl = round((curr_px - fri_px) * shares, 2)
+                extra_ret = round(((curr_px - fri_px) / fri_px) * 100.0, 4) if fri_px > 0 else 0.0
+
+                if plan["should_sell_now"] and days_in_par >= 1:
+                    sell_oid = None
+                    sell_ostatus = "SIMULATED_FILLED"
+                    if can_paper and row["execution_mode"] == "ALPACA_PAPER":
+                        try:
+                            # Vender EXCLUSIVAMENTE los títulos de este lote paralelo (sin afectar lotes nuevos)
+                            s_ord = self.broker.submit_paper_sell_order(
+                                symbol=tkr,
+                                qty=shares,
+                                client_order_id=f"par-{cid}-{tkr}-s-{int(time.time())%100000}",
+                            )
+                            sell_oid = s_ord["alpaca_order_id"]
+                            sell_ostatus = s_ord["status"]
+                            if s_ord.get("filled_avg_price"):
+                                curr_px = float(s_ord["filled_avg_price"])
+                                tot_pnl = round((curr_px - orig_px) * shares, 2)
+                                extra_pnl = round((curr_px - fri_px) * shares, 2)
+                            s_ord["week_code"] = f"PAR-{row['origin_week_code']}"
+                            s_ord["reason"] = plan["exit_reason_detail"]
+                            upsert_alpaca_paper_order(s_ord, self.db_path)
+                        except Exception as e:
+                            logger.warning(f"Aviso en orden Paper SELL Cartera Paralela {tkr}: {e}")
+
+                    upd.update(
+                        {
+                            "status": "SOLD_WATCHING",
+                            "current_price": curr_px,
+                            "peak_price": peak_px,
+                            "days_in_parallel": days_in_par,
+                            "ml_sell_now_prob": plan["ml_sell_now_prob"],
+                            "ml_next_5d_return_est_pct": plan["ml_next_5d_return_est_pct"],
+                            "ml_next_5d_win_prob": plan["ml_next_5d_win_prob"],
+                            "estimated_days_to_sell": 0,
+                            "estimated_sell_date": today_iso,
+                            "estimated_target_sell_price": curr_px,
+                            "dynamic_trailing_stop_price": plan["dynamic_trailing_stop_price"],
+                            "sell_guidance_label": "🔴 VENDIDA EN PARALELO",
+                            "sell_guidance_detail": plan["exit_reason_detail"],
+                            "exit_date": today_iso,
+                            "exit_price": curr_px,
+                            "exit_reason_code": plan["exit_reason_code"],
+                            "exit_reason_detail": plan["exit_reason_detail"],
+                            "alpaca_sell_order_id": sell_oid,
+                            "alpaca_sell_status": sell_ostatus,
+                            "total_pnl_usd": tot_pnl,
+                            "total_return_pct": tot_ret,
+                            "extra_pnl_vs_friday_usd": extra_pnl,
+                            "extra_return_vs_friday_pct": extra_ret,
+                            "parallel_audit_summary": f"Vendida en Cartera Paralela a ${curr_px:.2f} ({extra_pnl:+.2f} $ vs viernes). En vigilancia post-venta.",
+                        }
+                    )
+                    upsert_parallel_carryover_position(upd, self.db_path)
+                    save_parallel_surveillance_logs(
+                        [
+                            {
+                                "carry_id": cid,
+                                "ticker": tkr,
+                                "date": today_iso,
+                                "day_in_parallel": days_in_par,
+                                "phase": "PARALLEL_EXIT",
+                                "close_price": curr_px,
+                                "estimated_target_price": curr_px,
+                                "trailing_stop_price": plan["dynamic_trailing_stop_price"],
+                                "ml_sell_prob": plan["ml_sell_now_prob"],
+                                "estimated_days_left": 0,
+                                "return_from_friday_pct": extra_ret,
+                                "action_taken": "PARALLEL_AUTO_SELL",
+                                "notes": plan["exit_reason_detail"],
+                            }
+                        ],
+                        self.db_path,
+                    )
+                    parallel_sells += 1
+                else:
+                    upd.update(
+                        {
+                            "current_price": curr_px,
+                            "peak_price": peak_px,
+                            "days_in_parallel": days_in_par,
+                            "ml_sell_now_prob": plan["ml_sell_now_prob"],
+                            "ml_next_5d_return_est_pct": plan["ml_next_5d_return_est_pct"],
+                            "ml_next_5d_win_prob": plan["ml_next_5d_win_prob"],
+                            "estimated_days_to_sell": plan["estimated_days_to_sell"],
+                            "estimated_sell_date": plan["estimated_sell_date"],
+                            "estimated_target_sell_price": plan["estimated_target_sell_price"],
+                            "dynamic_trailing_stop_price": plan["dynamic_trailing_stop_price"],
+                            "sell_guidance_label": plan["sell_guidance_label"],
+                            "sell_guidance_detail": plan["sell_guidance_detail"],
+                            "total_pnl_usd": tot_pnl,
+                            "total_return_pct": tot_ret,
+                            "extra_pnl_vs_friday_usd": extra_pnl,
+                            "extra_return_vs_friday_pct": extra_ret,
+                            "parallel_audit_summary": plan["sell_guidance_detail"],
+                        }
+                    )
+                    upsert_parallel_carryover_position(upd, self.db_path)
+                    if today_iso > fri_dt:
+                        save_parallel_surveillance_logs(
+                            [
+                                {
+                                    "carry_id": cid,
+                                    "ticker": tkr,
+                                    "date": today_iso,
+                                    "day_in_parallel": days_in_par,
+                                    "phase": "HOLDING_PARALLEL",
+                                    "close_price": curr_px,
+                                    "estimated_target_price": plan["estimated_target_sell_price"],
+                                    "trailing_stop_price": plan["dynamic_trailing_stop_price"],
+                                    "ml_sell_prob": plan["ml_sell_now_prob"],
+                                    "estimated_days_left": plan["estimated_days_to_sell"],
+                                    "return_from_friday_pct": extra_ret,
+                                    "action_taken": "HOLD_PARALLEL",
+                                    "notes": plan["sell_guidance_detail"],
+                                }
+                            ],
+                            self.db_path,
+                        )
+        return parallel_sells

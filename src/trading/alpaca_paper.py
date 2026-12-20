@@ -154,6 +154,16 @@ class AlpacaPaperBroker:
             logger.debug(f"No se pudo consultar la orden {order_id}: {e}")
             return None
 
+    def cancel_paper_order(self, order_id: str) -> bool:
+        """Cancela una orden aún no ejecutada (ej. ACCEPTED en fin de semana) en Alpaca Paper."""
+        try:
+            tc = self._get_trading_client()
+            tc.cancel_order_by_id(order_id)
+            return True
+        except Exception as e:
+            logger.debug(f"No se pudo cancelar la orden {order_id}: {e}")
+            return False
+
     def _serialize_order(self, o: Any) -> Dict[str, Any]:
         f_px = getattr(o, "filled_avg_price", None)
         f_qty = getattr(o, "filled_qty", None)

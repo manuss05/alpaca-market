@@ -17,10 +17,13 @@ from src.db.schema import SCHEMA_DDL
 
 
 def ensure_ml_schema(db_path: Union[str, Path, sqlite3.Connection] = "data/portfolio.db") -> sqlite3.Connection:
-    """Garantiza que una conexión o fichero SQLite contenga todas las tablas y columnas ML (US + Europa €)."""
+    """Garantiza que una conexión o fichero SQLite contenga todas las tablas y columnas ML (US, Europa € y Cartera Paralela)."""
     conn = get_connection(db_path)
-    cur = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='weekly_trials'")
-    if not cur.fetchone():
+    cur = conn.execute(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('weekly_trials', 'parallel_carryover_positions', 'parallel_surveillance_logs')"
+    )
+    row_cnt = cur.fetchone()
+    if not row_cnt or row_cnt[0] < 3:
         conn.executescript(SCHEMA_DDL)
         conn.commit()
 
@@ -41,6 +44,17 @@ def ensure_ml_schema(db_path: Union[str, Path, sqlite3.Connection] = "data/portf
         if col_name not in existing_cols:
             conn.execute(f"ALTER TABLE weekly_recommendations ADD COLUMN {col_name} {col_ddl};")
             added_any = True
+
+    cur_tp_cols = conn.execute("PRAGMA table_info(trial_positions)").fetchall()
+    existing_tp_cols = {r[1] for r in cur_tp_cols}
+    for col_name, col_ddl in [
+        ("carried_over_to_parallel", "INTEGER NOT NULL DEFAULT 0"),
+        ("parallel_carry_id", "INTEGER"),
+    ]:
+        if col_name not in existing_tp_cols:
+            conn.execute(f"ALTER TABLE trial_positions ADD COLUMN {col_name} {col_ddl};")
+            added_any = True
+
     if added_any:
         conn.commit()
     return conn
@@ -144,7 +158,8 @@ def upsert_trial_position(
                 post_sale_high_price, post_sale_low_price, post_sale_end_price,
                 post_sale_days_monitored, missed_upside_pct, avoided_drawdown_pct,
                 exit_efficiency_pct, was_exit_accurate, exit_verdict_label,
-                exit_audit_summary, entry_features_json, exit_features_json, updated_at
+                exit_audit_summary, entry_features_json, exit_features_json,
+                carried_over_to_parallel, parallel_carry_id, updated_at
             ) VALUES (
                 ?, ?, ?, ?, ?, ?, ?,
                 ?, ?, ?, ?,
@@ -158,7 +173,8 @@ def upsert_trial_position(
                 ?, ?, ?,
                 ?, ?, ?,
                 ?, ?, ?,
-                ?, ?, ?, datetime('now')
+                ?, ?, ?,
+                ?, ?, datetime('now')
             )
             ON CONFLICT(trial_id, ticker) DO UPDATE SET
                 status = excluded.status,
@@ -201,6 +217,8 @@ def upsert_trial_position(
                 exit_audit_summary = excluded.exit_audit_summary,
                 entry_features_json = COALESCE(excluded.entry_features_json, trial_positions.entry_features_json),
                 exit_features_json = COALESCE(excluded.exit_features_json, trial_positions.exit_features_json),
+                carried_over_to_parallel = excluded.carried_over_to_parallel,
+                parallel_carry_id = COALESCE(excluded.parallel_carry_id, trial_positions.parallel_carry_id),
                 updated_at = datetime('now');
             """,
             (
@@ -250,6 +268,8 @@ def upsert_trial_position(
                 pos.get("exit_audit_summary"),
                 entry_feat,
                 exit_feat,
+                1 if pos.get("carried_over_to_parallel") else 0,
+                pos.get("parallel_carry_id"),
             ),
         )
         cur = conn.execute(
@@ -614,6 +634,259 @@ def get_alpaca_paper_orders_df(
     """Obtiene el registro de órdenes de Alpaca Paper Trading."""
     conn = ensure_ml_schema(db_path)
     return pd.read_sql_query("SELECT * FROM alpaca_paper_orders ORDER BY id DESC", conn)
+
+
+def upsert_parallel_carryover_position(
+    pos: Dict[str, Any],
+    db_path: Union[str, Path, sqlite3.Connection] = "data/portfolio.db",
+) -> int:
+    """Crea o actualiza una posición transferida a la Cartera Paralela de Prórroga ML."""
+    conn = ensure_ml_schema(db_path)
+    with conn:
+        conn.execute(
+            """
+            INSERT INTO parallel_carryover_positions (
+                origin_trial_id, origin_position_id, origin_week_code,
+                ticker, asset_name, asset_type, sector, execution_mode, status,
+                shares, original_entry_date, original_entry_price,
+                friday_transfer_date, friday_transfer_price, invested_usd,
+                current_price, peak_price, days_in_parallel, max_hold_days,
+                carryover_reason, ml_sell_now_prob, ml_next_5d_return_est_pct,
+                ml_next_5d_win_prob, estimated_days_to_sell, estimated_sell_date,
+                estimated_target_sell_price, dynamic_trailing_stop_price,
+                sell_guidance_label, sell_guidance_detail,
+                exit_date, exit_price, exit_reason_code, exit_reason_detail,
+                alpaca_sell_order_id, alpaca_sell_status,
+                total_pnl_usd, total_return_pct,
+                extra_pnl_vs_friday_usd, extra_return_vs_friday_pct,
+                post_sale_high_price, post_sale_low_price,
+                was_parallel_exit_accurate, parallel_audit_summary, updated_at
+            ) VALUES (
+                ?, ?, ?,
+                ?, ?, ?, ?, ?, ?,
+                ?, ?, ?,
+                ?, ?, ?,
+                ?, ?, ?, ?,
+                ?, ?, ?,
+                ?, ?, ?,
+                ?, ?,
+                ?, ?,
+                ?, ?, ?, ?,
+                ?, ?,
+                ?, ?,
+                ?, ?,
+                ?, ?,
+                ?, ?, datetime('now')
+            )
+            ON CONFLICT(origin_trial_id, ticker) DO UPDATE SET
+                status = excluded.status,
+                current_price = excluded.current_price,
+                peak_price = excluded.peak_price,
+                days_in_parallel = excluded.days_in_parallel,
+                max_hold_days = excluded.max_hold_days,
+                carryover_reason = COALESCE(excluded.carryover_reason, parallel_carryover_positions.carryover_reason),
+                ml_sell_now_prob = excluded.ml_sell_now_prob,
+                ml_next_5d_return_est_pct = excluded.ml_next_5d_return_est_pct,
+                ml_next_5d_win_prob = excluded.ml_next_5d_win_prob,
+                estimated_days_to_sell = excluded.estimated_days_to_sell,
+                estimated_sell_date = excluded.estimated_sell_date,
+                estimated_target_sell_price = excluded.estimated_target_sell_price,
+                dynamic_trailing_stop_price = excluded.dynamic_trailing_stop_price,
+                sell_guidance_label = excluded.sell_guidance_label,
+                sell_guidance_detail = excluded.sell_guidance_detail,
+                exit_date = excluded.exit_date,
+                exit_price = excluded.exit_price,
+                exit_reason_code = excluded.exit_reason_code,
+                exit_reason_detail = excluded.exit_reason_detail,
+                alpaca_sell_order_id = COALESCE(excluded.alpaca_sell_order_id, parallel_carryover_positions.alpaca_sell_order_id),
+                alpaca_sell_status = COALESCE(excluded.alpaca_sell_status, parallel_carryover_positions.alpaca_sell_status),
+                total_pnl_usd = excluded.total_pnl_usd,
+                total_return_pct = excluded.total_return_pct,
+                extra_pnl_vs_friday_usd = excluded.extra_pnl_vs_friday_usd,
+                extra_return_vs_friday_pct = excluded.extra_return_vs_friday_pct,
+                post_sale_high_price = excluded.post_sale_high_price,
+                post_sale_low_price = excluded.post_sale_low_price,
+                was_parallel_exit_accurate = excluded.was_parallel_exit_accurate,
+                parallel_audit_summary = excluded.parallel_audit_summary,
+                updated_at = datetime('now');
+            """,
+            (
+                int(pos["origin_trial_id"]),
+                pos.get("origin_position_id"),
+                pos["origin_week_code"],
+                pos["ticker"].strip().upper(),
+                pos.get("asset_name", pos["ticker"]),
+                pos.get("asset_type", "STOCK"),
+                pos.get("sector", ""),
+                pos.get("execution_mode", "WALK_FORWARD_SIM"),
+                pos.get("status", "HOLDING_PARALLEL"),
+                float(pos["shares"]),
+                pos["original_entry_date"],
+                float(pos["original_entry_price"]),
+                pos["friday_transfer_date"],
+                float(pos["friday_transfer_price"]),
+                float(pos["invested_usd"]),
+                float(pos["current_price"]),
+                float(pos.get("peak_price", max(float(pos["friday_transfer_price"]), float(pos["current_price"])))),
+                int(pos.get("days_in_parallel", 0)),
+                int(pos.get("max_hold_days", 15)),
+                pos.get("carryover_reason", ""),
+                float(pos.get("ml_sell_now_prob", 0.0)),
+                float(pos.get("ml_next_5d_return_est_pct", 0.0)),
+                float(pos.get("ml_next_5d_win_prob", 0.5)),
+                int(pos.get("estimated_days_to_sell", 5)),
+                pos.get("estimated_sell_date"),
+                pos.get("estimated_target_sell_price"),
+                pos.get("dynamic_trailing_stop_price"),
+                pos.get("sell_guidance_label", ""),
+                pos.get("sell_guidance_detail", ""),
+                pos.get("exit_date"),
+                pos.get("exit_price"),
+                pos.get("exit_reason_code"),
+                pos.get("exit_reason_detail"),
+                pos.get("alpaca_sell_order_id"),
+                pos.get("alpaca_sell_status"),
+                float(pos.get("total_pnl_usd", 0.0)),
+                float(pos.get("total_return_pct", 0.0)),
+                float(pos.get("extra_pnl_vs_friday_usd", 0.0)),
+                float(pos.get("extra_return_vs_friday_pct", 0.0)),
+                pos.get("post_sale_high_price"),
+                pos.get("post_sale_low_price"),
+                pos.get("was_parallel_exit_accurate"),
+                pos.get("parallel_audit_summary", ""),
+            ),
+        )
+        cur = conn.execute(
+            "SELECT carry_id FROM parallel_carryover_positions WHERE origin_trial_id = ? AND ticker = ?",
+            (int(pos["origin_trial_id"]), pos["ticker"].strip().upper()),
+        )
+        row = cur.fetchone()
+        return int(row[0])
+
+
+def save_parallel_surveillance_logs(
+    logs: List[Dict[str, Any]],
+    db_path: Union[str, Path, sqlite3.Connection] = "data/portfolio.db",
+) -> int:
+    """Persiste el seguimiento diario de posiciones dentro de la Cartera Paralela."""
+    if not logs:
+        return 0
+    conn = ensure_ml_schema(db_path)
+    with conn:
+        for lg in logs:
+            conn.execute(
+                """
+                INSERT INTO parallel_surveillance_logs (
+                    carry_id, ticker, date, day_in_parallel, phase,
+                    close_price, estimated_target_price, trailing_stop_price,
+                    ml_sell_prob, estimated_days_left, return_from_friday_pct,
+                    action_taken, notes
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(carry_id, date) DO UPDATE SET
+                    day_in_parallel = excluded.day_in_parallel,
+                    phase = excluded.phase,
+                    close_price = excluded.close_price,
+                    estimated_target_price = excluded.estimated_target_price,
+                    trailing_stop_price = excluded.trailing_stop_price,
+                    ml_sell_prob = excluded.ml_sell_prob,
+                    estimated_days_left = excluded.estimated_days_left,
+                    return_from_friday_pct = excluded.return_from_friday_pct,
+                    action_taken = excluded.action_taken,
+                    notes = excluded.notes;
+                """,
+                (
+                    int(lg["carry_id"]),
+                    lg["ticker"].strip().upper(),
+                    lg["date"],
+                    int(lg.get("day_in_parallel", 1)),
+                    lg["phase"],
+                    float(lg["close_price"]),
+                    lg.get("estimated_target_price"),
+                    lg.get("trailing_stop_price"),
+                    lg.get("ml_sell_prob"),
+                    lg.get("estimated_days_left"),
+                    lg.get("return_from_friday_pct"),
+                    lg.get("action_taken", "HOLD_PARALLEL"),
+                    lg.get("notes", ""),
+                ),
+            )
+    return len(logs)
+
+
+def get_parallel_carryover_positions_df(
+    status_filter: Optional[str] = None,
+    db_path: Union[str, Path, sqlite3.Connection] = "data/portfolio.db",
+) -> pd.DataFrame:
+    """Devuelve las posiciones de la Cartera Paralela de Prórroga ML."""
+    conn = ensure_ml_schema(db_path)
+    if status_filter:
+        return pd.read_sql_query(
+            "SELECT * FROM parallel_carryover_positions WHERE status = ? ORDER BY friday_transfer_date DESC, ticker ASC",
+            conn,
+            params=(status_filter,),
+        )
+    return pd.read_sql_query(
+        """
+        SELECT * FROM parallel_carryover_positions
+        ORDER BY CASE WHEN status = 'HOLDING_PARALLEL' THEN 0 ELSE 1 END,
+                 friday_transfer_date DESC, ticker ASC;
+        """,
+        conn,
+    )
+
+
+def get_parallel_surveillance_logs_df(
+    carry_id: Optional[int] = None,
+    db_path: Union[str, Path, sqlite3.Connection] = "data/portfolio.db",
+) -> pd.DataFrame:
+    """Obtiene la curva diaria de precio, objetivo estimado y trailing stop de la Cartera Paralela."""
+    conn = ensure_ml_schema(db_path)
+    if carry_id is not None:
+        return pd.read_sql_query(
+            "SELECT * FROM parallel_surveillance_logs WHERE carry_id = ? ORDER BY date ASC",
+            conn,
+            params=(int(carry_id),),
+        )
+    return pd.read_sql_query("SELECT * FROM parallel_surveillance_logs ORDER BY carry_id ASC, date ASC", conn)
+
+
+def compute_parallel_portfolio_kpis(
+    db_path: Union[str, Path, sqlite3.Connection] = "data/portfolio.db",
+) -> Dict[str, Any]:
+    """Calcula los KPIs consolidados exclusivos de la Cartera Paralela de Prórroga ML."""
+    df = get_parallel_carryover_positions_df(db_path=db_path)
+    if df.empty:
+        return {
+            "total_carried": 0,
+            "active_holding": 0,
+            "closed_count": 0,
+            "active_market_value_usd": 0.0,
+            "total_pnl_usd": 0.0,
+            "extra_pnl_vs_friday_usd": 0.0,
+            "avg_extra_return_pct": 0.0,
+            "positive_carry_rate_pct": 0.0,
+            "exit_accuracy_pct": 0.0,
+        }
+    active = df[df["status"] == "HOLDING_PARALLEL"]
+    closed = df[df["status"] != "HOLDING_PARALLEL"]
+    active_val = float((active["shares"] * active["current_price"]).sum()) if not active.empty else 0.0
+    tot_pnl = float(df["total_pnl_usd"].sum())
+    extra_pnl = float(df["extra_pnl_vs_friday_usd"].sum())
+    avg_extra_ret = float(df["extra_return_vs_friday_pct"].mean())
+    pos_rate = float((df["extra_pnl_vs_friday_usd"] >= 0).mean() * 100.0)
+    audited = df[df["was_parallel_exit_accurate"].notna()]
+    acc = float(audited["was_parallel_exit_accurate"].mean() * 100.0) if not audited.empty else 0.0
+    return {
+        "total_carried": int(len(df)),
+        "active_holding": int(len(active)),
+        "closed_count": int(len(closed)),
+        "active_market_value_usd": round(active_val, 2),
+        "total_pnl_usd": round(tot_pnl, 2),
+        "extra_pnl_vs_friday_usd": round(extra_pnl, 2),
+        "avg_extra_return_pct": round(avg_extra_ret, 2),
+        "positive_carry_rate_pct": round(pos_rate, 1),
+        "exit_accuracy_pct": round(acc, 1),
+    }
 
 
 def compute_aggregate_trials_kpis(

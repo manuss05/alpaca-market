@@ -34,23 +34,23 @@ Desde la carpeta del proyecto ejecuta:
 .\.venv\Scripts\python.exe run.py
 ```
 
-Se abrirá en tu navegador (`http://localhost:8501`) con **6 secciones en el menú izquierdo**:
+Se abrirá automáticamente en tu navegador (habitualmente en `http://localhost:8501`, o en el siguiente puerto libre si ya tienes otra instancia abierta) con **6 secciones en el menú izquierdo**:
 
-1. **🌐 Visión Conjunto (Todas las Pruebas):**
-   - Muestra el beneficio acumulado de todas las semanas, el **Alpha ganado por las ventas automáticas ML** frente a mantener pasivamente hasta el viernes, el porcentaje global de ventas acertadas y la tabla resumen de cada semana.
-2. **🔬 Detalle por Prueba & Vigilancia:**
-   - Elige cualquier semana (incluida la prueba activa en `ALPACA_PAPER`) para ver exactamente qué acciones se compraron, a qué precio se vendieron y el **gráfico interactivo de Vigilancia Post-Venta** (línea continua azul durante la tenencia → estrella roja en la venta automática → línea discontinua morada mostrando qué hizo la acción después de venderla).
-3. **🔮 Invertir Próxima Semana (IA) & Envío a tu Correo:**
-   - Presenta **las 5 acciones que deberías comprar la próxima semana** integrando EE. UU. (`$`) y **mercados europeos en euros (`€`)** (aunque estos últimos no aparezcan en Alpaca Paper), con precios e inversión sugerida en **`€`**, *Take-Profit / Stop-Loss*, radar específico europeo y un desplegable **📧 Enviar Resumen de estas 5 Acciones a mi Correo Electrónico** (también ejecutable por consola con `.\.venv\Scripts\python.exe run.py --send-email`).
-4. **🧠 Modelos ML y Métricas:**
-   - Compara los algoritmos entrenados (`NaiveBaseline`, `Logistic/Ridge`, `RandomForest`, `HistGradientBoosting`) con intervalos de confianza al 95%, matrices de confusión, rendimiento en acciones vs. ETFs y variables más importantes.
-5. **⚡ Alpaca Paper & Exportación:**
-   - Muestra en vivo el saldo simulado de tu cuenta Alpaca Paper, el estado del mercado estadounidense, el listado de órdenes Paper enviadas y botones de 1 clic para:
-     - Lanzar/verificar la prueba aleatoria de la semana actual.
-     - Ejecutar el ciclo de vigilancia y auto-venta ML.
+1. **Visión Conjunto (Pruebas Semanales):**
+   - Muestra el beneficio acumulado de todas las semanas, el **Alpha ganado por las ventas automáticas ML** frente a mantener pasivamente hasta el viernes, el porcentaje global de ventas acertadas y la tabla ordenable de cada semana (selecciona una fila para saltar directamente a su inspección).
+2. **Inspección por Prueba y Vigilancia:**
+   - Elige cualquier semana (incluida la prueba activa en `Alpaca Paper`) para ver exactamente qué acciones se compraron, a qué precio se vendieron y el **gráfico interactivo de vigilancia post-venta** (línea continua azul durante la tenencia → estrella carmesí en la venta automática → línea discontinua índigo mostrando qué hizo la acción después de venderla).
+3. **Selección Próxima Semana (IA):**
+   - Presenta **las 5 acciones seleccionadas para la próxima semana** integrando EE. UU. (`$ USD`) y **mercados europeos (`€ EUR`)**, mostrando cada activo en su divisa nativa de negociación junto a su equivalencia en euros y el tipo de cambio aplicado, *Take-Profit / Stop-Loss*, mapa estratégico y envío por correo electrónico con confirmación previa (también ejecutable con `python run.py --send-email`).
+4. **Diagnóstico de Modelos ML:**
+   - Compara los algoritmos entrenados (`NaiveBaseline`, `Logistic/Ridge`, `RandomForest`, `HistGradientBoosting`) con intervalos de confianza al 95%, umbrales calibrados, matrices de confusión, desempeño por subgrupos y variables más influyentes.
+5. **Operativa Paper y Exportación:**
+   - Muestra en vivo el saldo simulado de tu cuenta Alpaca Paper, el estado de la sesión estadounidense, el historial de órdenes y controles con confirmación previa para:
+     - Iniciar o verificar la prueba aleatoria de la semana actual.
+     - Evaluar salidas automáticas y vigilancia post-venta ML.
      - Reentrenar modelos y descargar informes en **Excel (`.xlsx`)**, **CSV (`.csv`)**, **PDF (`.pdf`)** o **Markdown (`.md`)**.
-6. **📈 Gráfico Técnico por Activo:**
-   - Consulta libre de velas japonesas, medias móviles (`SMA 20/50`, `EMA 20`), `RSI 14`, volatilidad y *drawdown* de cualquier activo del universo.
+6. **Análisis Técnico por Activo:**
+   - Consulta libre de velas diarias (OHLCV) en divisa nativa, medias móviles (`SMA 20/50`, `EMA 20`), `RSI 14`, volatilidad y *drawdown* de cualquier activo del universo.
 
 ---
 

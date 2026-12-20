@@ -32,7 +32,7 @@ from src.db.ml_repository import (
     get_top5_stocks_to_buy_df,
 )
 
-DEFAULT_RECIPIENT_EMAIL = "manuess05@gmail.com"
+DEFAULT_RECIPIENT_EMAIL = ""
 
 
 @dataclass
@@ -306,6 +306,21 @@ def send_top5_stocks_email(
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(html_body, encoding="utf-8")
         saved_path_str = str(p.resolve())
+
+    # Vía 0: Validación explícita de destinatario antes de intentar despacho
+    if not recipient or "@" not in recipient:
+        return EmailDeliveryResult(
+            sent=False,
+            is_draft=False,
+            method="HTML_READY",
+            recipient=recipient or "",
+            subject=subject,
+            html_path=saved_path_str,
+            message=(
+                f"Vista previa HTML guardada en '{saved_path_str}'. "
+                "Indique una dirección de correo válida (por ejemplo, nombre@dominio.com) para enviarlo."
+            ),
+        )
 
     # Vía 1: SMTP configurado en .env
     try:

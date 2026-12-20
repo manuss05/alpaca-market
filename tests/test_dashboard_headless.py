@@ -88,11 +88,12 @@ def test_dashboard_headless_all_ml_views_navigation(populated_ml_dashboard_db, m
     assert len(at.exception) == 0
 
     views_to_test = [
-        "🔬 Detalle por Prueba & Vigilancia",
-        "🔮 Invertir Próxima Semana (IA)",
-        "🧠 Modelos ML y Métricas",
-        "⚡ Alpaca Paper & Exportación",
-        "📈 Gráfico Técnico por Activo",
+        "Inspección por Prueba y Vigilancia",
+        "Cartera Paralela (Post-Viernes)",
+        "Selección Próxima Semana (IA)",
+        "Diagnóstico de Modelos ML",
+        "Operativa Paper y Exportación",
+        "Análisis Técnico por Activo",
     ]
 
     for view_name in views_to_test:

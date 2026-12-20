@@ -30,6 +30,7 @@ def generate_ml_excel_workbook(
     recs_df: pd.DataFrame,
     models_df: pd.DataFrame,
     kpis: Dict[str, Any],
+    parallel_df: Optional[pd.DataFrame] = None,
 ) -> bytes:
     """
     Genera un libro Excel (.xlsx) institucional con 5 pestañas para revisar cómodamente
@@ -270,6 +271,53 @@ def generate_ml_excel_workbook(
                 if sel:
                     cell.fill = green_fill
     _auto_fit_worksheet(ws5, max_width=55)
+
+    # 6. Hoja opcional Cartera_Paralela (si se proporciona parallel_df)
+    if parallel_df is not None:
+        ws6 = wb.create_sheet("Cartera_Paralela")
+        par_headers = [
+            "Semana Origen", "Ticker", "Nombre", "Modo", "Estado", "Títulos",
+            "Fecha Compra Lunes", "Precio Compra ($)", "Viernes Traspaso", "Precio Viernes ($)",
+            "Precio Actual / Salida ($)", "Sesiones en Paralelo",
+            "Fecha Venta Estimada ML", "Precio Objetivo ML ($)", "Trailing Stop ($)",
+            "P&L Total ($)", "Extra vs Viernes ($)", "Extra vs Viernes (%)", "Guía / Auditoría ML"
+        ]
+        for col_i, h in enumerate(par_headers, 1):
+            c = ws6.cell(row=1, column=col_i, value=h)
+            c.fill = hdr_fill
+            c.font = hdr_font
+
+        if not parallel_df.empty:
+            for r_i, (_, pr) in enumerate(parallel_df.iterrows(), 2):
+                is_open = pr.get("status") == "HOLDING_PARALLEL"
+                vals = [
+                    pr.get("origin_week_code", ""),
+                    pr.get("ticker", ""),
+                    pr.get("asset_name", ""),
+                    pr.get("execution_mode", ""),
+                    pr.get("status", ""),
+                    round(float(pr.get("shares", 0.0)), 4),
+                    pr.get("original_entry_date", ""),
+                    round(float(pr.get("original_entry_price", 0.0)), 2),
+                    pr.get("friday_transfer_date", ""),
+                    round(float(pr.get("friday_transfer_price", 0.0)), 2),
+                    round(float(pr.get("exit_price") or pr.get("current_price", 0.0)), 2),
+                    int(pr.get("days_in_parallel", 0)),
+                    pr.get("exit_date") or pr.get("estimated_sell_date", ""),
+                    round(float(pr.get("estimated_target_sell_price") or 0.0), 2),
+                    round(float(pr.get("dynamic_trailing_stop_price") or 0.0), 2),
+                    round(float(pr.get("total_pnl_usd", 0.0)), 2),
+                    round(float(pr.get("extra_pnl_vs_friday_usd", 0.0)), 2),
+                    round(float(pr.get("extra_return_vs_friday_pct", 0.0)), 2),
+                    pr.get("parallel_audit_summary") or pr.get("sell_guidance_detail", ""),
+                ]
+                for c_i, v in enumerate(vals, 1):
+                    cell = ws6.cell(row=r_i, column=c_i, value=v)
+                    cell.font = bold_font if is_open and c_i in (2, 5, 13, 14) else normal_font
+                    cell.border = border
+                    if is_open:
+                        cell.fill = blue_fill
+        _auto_fit_worksheet(ws6, max_width=65)
 
     buf = io.BytesIO()
     wb.save(buf)

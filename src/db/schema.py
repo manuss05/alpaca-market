@@ -178,6 +178,8 @@ CREATE TABLE IF NOT EXISTS trial_positions (
     exit_audit_summary TEXT,
     entry_features_json TEXT,
     exit_features_json TEXT,
+    carried_over_to_parallel INTEGER NOT NULL DEFAULT 0,
+    parallel_carry_id INTEGER,
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at TEXT NOT NULL DEFAULT (datetime('now')),
     UNIQUE(trial_id, ticker)
@@ -287,6 +289,79 @@ CREATE INDEX IF NOT EXISTS idx_trial_pos_trial ON trial_positions(trial_id);
 CREATE INDEX IF NOT EXISTS idx_trial_pos_ticker ON trial_positions(ticker);
 CREATE INDEX IF NOT EXISTS idx_surv_pos_date ON position_surveillance_logs(position_id, date);
 CREATE INDEX IF NOT EXISTS idx_recs_week_rank ON weekly_recommendations(target_week_code, rank_order);
+
+-- 12. Cartera Paralela de Prórroga ML (Acciones mantenidas tras el viernes con estimador de venta)
+CREATE TABLE IF NOT EXISTS parallel_carryover_positions (
+    carry_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    origin_trial_id INTEGER NOT NULL REFERENCES weekly_trials(trial_id) ON DELETE CASCADE,
+    origin_position_id INTEGER REFERENCES trial_positions(position_id) ON DELETE SET NULL,
+    origin_week_code TEXT NOT NULL,
+    ticker TEXT NOT NULL,
+    asset_name TEXT NOT NULL,
+    asset_type TEXT NOT NULL CHECK(asset_type IN ('STOCK', 'ETF')),
+    sector TEXT,
+    execution_mode TEXT NOT NULL CHECK(execution_mode IN ('ALPACA_PAPER', 'WALK_FORWARD_SIM', 'LOCAL_SIM')),
+    status TEXT NOT NULL CHECK(status IN ('HOLDING_PARALLEL', 'SOLD_WATCHING', 'CLOSED_AUDITED')),
+    shares REAL NOT NULL CHECK(shares > 0.0),
+    original_entry_date TEXT NOT NULL,
+    original_entry_price REAL NOT NULL,
+    friday_transfer_date TEXT NOT NULL,
+    friday_transfer_price REAL NOT NULL,
+    invested_usd REAL NOT NULL,
+    current_price REAL NOT NULL,
+    peak_price REAL NOT NULL,
+    days_in_parallel INTEGER NOT NULL DEFAULT 0,
+    max_hold_days INTEGER NOT NULL DEFAULT 15,
+    carryover_reason TEXT,
+    ml_sell_now_prob REAL NOT NULL DEFAULT 0.0,
+    ml_next_5d_return_est_pct REAL NOT NULL DEFAULT 0.0,
+    ml_next_5d_win_prob REAL NOT NULL DEFAULT 0.5,
+    estimated_days_to_sell INTEGER NOT NULL DEFAULT 5,
+    estimated_sell_date TEXT,
+    estimated_target_sell_price REAL,
+    dynamic_trailing_stop_price REAL,
+    sell_guidance_label TEXT,
+    sell_guidance_detail TEXT,
+    exit_date TEXT,
+    exit_price REAL,
+    exit_reason_code TEXT,
+    exit_reason_detail TEXT,
+    alpaca_sell_order_id TEXT,
+    alpaca_sell_status TEXT,
+    total_pnl_usd REAL NOT NULL DEFAULT 0.0,
+    total_return_pct REAL NOT NULL DEFAULT 0.0,
+    extra_pnl_vs_friday_usd REAL NOT NULL DEFAULT 0.0,
+    extra_return_vs_friday_pct REAL NOT NULL DEFAULT 0.0,
+    post_sale_high_price REAL,
+    post_sale_low_price REAL,
+    was_parallel_exit_accurate INTEGER,
+    parallel_audit_summary TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(origin_trial_id, ticker)
+);
+
+-- 13. Seguimiento Diario de la Cartera Paralela (Prórroga + Venta + Vigilancia Post-Venta)
+CREATE TABLE IF NOT EXISTS parallel_surveillance_logs (
+    log_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    carry_id INTEGER NOT NULL REFERENCES parallel_carryover_positions(carry_id) ON DELETE CASCADE,
+    ticker TEXT NOT NULL,
+    date TEXT NOT NULL,
+    day_in_parallel INTEGER NOT NULL,
+    phase TEXT NOT NULL CHECK(phase IN ('HOLDING_PARALLEL', 'PARALLEL_EXIT', 'PARALLEL_POST_SALE')),
+    close_price REAL NOT NULL,
+    estimated_target_price REAL,
+    trailing_stop_price REAL,
+    ml_sell_prob REAL,
+    estimated_days_left INTEGER,
+    return_from_friday_pct REAL,
+    action_taken TEXT NOT NULL,
+    notes TEXT,
+    UNIQUE(carry_id, date)
+);
+
+CREATE INDEX IF NOT EXISTS idx_parallel_status ON parallel_carryover_positions(status);
+CREATE INDEX IF NOT EXISTS idx_parallel_ticker ON parallel_carryover_positions(ticker);
 """
 
 

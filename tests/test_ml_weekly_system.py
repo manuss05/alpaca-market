@@ -318,13 +318,13 @@ def test_one_trial_per_week_and_mocked_alpaca_paper_lifecycle(synthetic_ml_db, t
     assert t2["already_existed"] is True
     assert t2["trial_id"] == t1["trial_id"]
 
-    # 3. Al llegar el viernes 2026-09-18 -> cierre automático de abiertas y paso a vigilancia
+    # 3. Al llegar el viernes 2026-09-18 sin impulso de prórroga (-0.5%) -> cierre automático de abiertas y paso a vigilancia
     mock_broker.get_latest_prices_bulk.return_value = {
-        "AAPL": 212.0,
-        "MSFT": 424.0,
-        "NVDA": 132.5,
-        "SPY": 583.0,
-        "QQQ": 503.5,
+        "AAPL": 199.0,
+        "MSFT": 398.0,
+        "NVDA": 124.2,
+        "SPY": 547.0,
+        "QQQ": 472.5,
     }
     mon_fri = engine.monitor_active_trials_and_surveillance(as_of_date="2026-09-18", use_alpaca_paper=True)
     assert mon_fri["auto_sells"] == t1["num_assets"]
@@ -425,4 +425,144 @@ def test_european_eur_markets_in_ml_advisor_and_top5_email(tmp_path, monkeypatch
         assert res.method == "SMTP"
         assert html_out.exists()
         mock_smtp.return_value.__enter__.return_value.sendmail.assert_called_once()
+
+
+def test_friday_carryover_parallel_portfolio_and_lot_isolation(synthetic_ml_db, tmp_path):
+    """
+    Verifica que:
+    1. Al llegar el viernes, una acción fuerte pasa a la Cartera Paralela sin venderse en Alpaca Paper,
+       calculando su fecha estimada de venta, precio objetivo y trailing stop dinámico.
+    2. El simulacro de la siguiente semana mantiene intactos sus $10,000 USD de presupuesto.
+    3. Si la siguiente semana también compra la misma acción, ambos lotes conviven aislados y
+       la venta posterior de la Cartera Paralela vende exclusivamente la cantidad exacta de su lote.
+    """
+    from src.db.ml_repository import get_parallel_carryover_positions_df
+
+    mock_broker = MagicMock()
+    mock_broker.is_configured = True
+    mock_broker.get_market_clock.return_value = {"is_open": True, "timestamp": "2026-09-14T10:00:00Z"}
+    mock_broker.get_latest_prices_bulk.return_value = {
+        "AAPL": 200.0,
+        "NVDA": 100.0,
+        "MSFT": 400.0,
+    }
+    mock_broker.submit_paper_buy_order.side_effect = lambda symbol, qty, client_order_id=None: {
+        "alpaca_order_id": f"buy-{client_order_id}",
+        "ticker": symbol,
+        "side": "BUY",
+        "qty": qty,
+        "status": "FILLED",
+        "filled_avg_price": mock_broker.get_latest_prices_bulk.return_value[symbol],
+        "filled_qty": qty,
+    }
+    sell_calls = []
+
+    def _record_sell(symbol, qty, client_order_id=None):
+        sell_calls.append((symbol, float(qty), client_order_id))
+        return {
+            "alpaca_order_id": f"sell-{client_order_id}",
+            "ticker": symbol,
+            "side": "SELL",
+            "qty": qty,
+            "status": "FILLED",
+            "filled_avg_price": mock_broker.get_latest_prices_bulk.return_value[symbol],
+            "filled_qty": qty,
+        }
+
+    mock_broker.submit_paper_sell_order.side_effect = _record_sell
+
+    engine = WeeklyMLExperimentEngine(
+        db_path=synthetic_ml_db,
+        broker=mock_broker,
+        model_bundle_path=tmp_path / "no_bundle.joblib",
+    )
+
+    # 1. Semana 1 (Lun 2026-09-14 -> Vie 2026-09-18)
+    w1 = engine.launch_weekly_trial(
+        target_date=datetime.date(2026, 9, 14),
+        budget_usd=10000.0,
+        min_assets=2,
+        max_assets=2,
+        seed=7,
+        use_alpaca_paper=True,
+    )
+    w1_pos = get_trial_positions_df(trial_id=w1["trial_id"], db_path=synthetic_ml_db)
+    strong_tkr = str(w1_pos.iloc[0]["ticker"])
+    weak_tkr = str(w1_pos.iloc[1]["ticker"])
+    strong_entry = float(w1_pos.iloc[0]["entry_price"])
+    strong_shares_w1 = float(w1_pos.iloc[0]["shares"])
+    weak_entry = float(w1_pos.iloc[1]["entry_price"])
+
+    # El viernes 2026-09-18: strong_tkr sube +8% cerca de máximos (califica para prórroga); weak_tkr cae -1%
+    mock_broker.get_latest_prices_bulk.return_value = {
+        "AAPL": 200.0,
+        "NVDA": 100.0,
+        "MSFT": 400.0,
+        strong_tkr: round(strong_entry * 1.08, 2),
+        weak_tkr: round(weak_entry * 0.99, 2),
+    }
+    mon_fri = engine.monitor_active_trials_and_surveillance(as_of_date="2026-09-18", use_alpaca_paper=True)
+    assert mon_fri["carried_to_parallel"] == 1
+    assert mon_fri["auto_sells"] == 1
+
+    par_df = get_parallel_carryover_positions_df(db_path=synthetic_ml_db)
+    assert len(par_df) == 1
+    par_row = par_df.iloc[0]
+    assert par_row["ticker"] == strong_tkr
+    assert par_row["status"] == "HOLDING_PARALLEL"
+    assert float(par_row["shares"]) == pytest.approx(strong_shares_w1)
+    assert par_row["estimated_sell_date"] > "2026-09-18"
+    assert float(par_row["estimated_target_sell_price"]) > float(par_row["current_price"])
+    assert float(par_row["dynamic_trailing_stop_price"]) < float(par_row["current_price"])
+
+    # Comprobar que strong_tkr NO se vendió el viernes en Alpaca Paper
+    assert all(sym != strong_tkr for sym, _, _ in sell_calls)
+
+    # 2. Semana 2 (Lun 2026-09-21): nuevo presupuesto completo de $10,000 USD e incluye también strong_tkr
+    five_prices = {
+        "AAPL": 200.0,
+        "NVDA": 100.0,
+        "MSFT": 400.0,
+        "AMZN": 180.0,
+        "META": 500.0,
+    }
+    five_prices[strong_tkr] = round(strong_entry * 1.08, 2)
+    # Limitar exactamente a 5 activos incluyendo strong_tkr para garantizar coincidencia al pedir 5/5
+    while len(five_prices) > 5:
+        for k in list(five_prices.keys()):
+            if k != strong_tkr:
+                del five_prices[k]
+                break
+    mock_broker.get_latest_prices_bulk.return_value = five_prices
+
+    w2_paper = engine.launch_weekly_trial(
+        target_date=datetime.date(2026, 9, 21),
+        budget_usd=10000.0,
+        min_assets=5,
+        max_assets=5,
+        seed=7,
+        use_alpaca_paper=True,
+    )
+    assert w2_paper["invested_usd"] > 9000.0  # Presupuesto de $10,000 intacto
+
+    w2_pos = get_trial_positions_df(trial_id=w2_paper["trial_id"], db_path=synthetic_ml_db)
+    overlap_pos = w2_pos[w2_pos["ticker"] == strong_tkr]
+    assert not overlap_pos.empty
+    assert "Coincidencia con Cartera Paralela" in str(overlap_pos.iloc[0]["exit_audit_summary"])
+
+    # 3. Provocar caída bajo el trailing stop en la Cartera Paralela el martes 2026-09-22:
+    # Debe vender EXCLUSIVAMENTE strong_shares_w1 del lote paralelo sin cerrar el lote nuevo de w2_paper
+    drop_px = round(float(par_row["dynamic_trailing_stop_price"]) * 0.97, 2)
+    mock_broker.get_latest_prices_bulk.return_value[strong_tkr] = drop_px
+    mon_par = engine.monitor_active_trials_and_surveillance(as_of_date="2026-09-22", use_alpaca_paper=True)
+    assert mon_par["parallel_sells"] == 1
+
+    par_sells_for_strong = [(sym, q, cid) for sym, q, cid in sell_calls if sym == strong_tkr and str(cid).startswith("par-")]
+    assert len(par_sells_for_strong) == 1
+    assert par_sells_for_strong[0][1] == pytest.approx(strong_shares_w1)
+
+    # El lote de la nueva semana sigue OPEN si no superó su propio stop desde su nuevo precio de entrada
+    w2_pos_after = get_trial_positions_df(trial_id=w2_paper["trial_id"], db_path=synthetic_ml_db)
+    assert w2_pos_after[w2_pos_after["ticker"] == strong_tkr].iloc[0]["shares"] == overlap_pos.iloc[0]["shares"]
+
 

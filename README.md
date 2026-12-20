@@ -6,9 +6,13 @@ El proyecto ejecuta de forma estructurada **1 prueba experimental por semana (Lu
 
 ---
 
-## 🚀 Inicio Rápido (Comando Único)
+## 🚀 Inicio Rápido (Doble Clic o Comando Único)
 
-### 1. Arrancar el Dashboard Web Interactivo (Por Prueba o Conjunto)
+### En Windows (sin abrir terminal)
+- Haz doble clic en **`iniciar_dashboard.bat`** para abrir directamente el Dashboard interactivo en tu navegador (`http://localhost:8501`).
+- Haz doble clic en **`actualizar_y_enviar_resumen.bat`** para ejecutar el ciclo de vigilancia/auto-venta ML en Alpaca Paper, actualizar los informes y enviar el resumen Top 5 por correo.
+
+### 1. Arrancar el Dashboard Web Interactivo desde terminal
 ```bash
 python run.py
 ```

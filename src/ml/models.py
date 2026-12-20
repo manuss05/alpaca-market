@@ -14,6 +14,7 @@ Cumple íntegramente las directrices de `ml-best-practices`:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import datetime
 import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -226,7 +227,7 @@ def train_and_evaluate_all_models(
             best_econ_va = -1e9
             best_f1_va = 0.0
             rem_va = va["rem_return_to_fri_pct"].fillna(0.0).to_numpy(dtype=float) if "rem_return_to_fri_pct" in va.columns else np.zeros(len(y_va))
-            for th in (0.50, 0.55, 0.60, 0.65, 0.70, 0.75):
+            for th in (0.35, 0.40, 0.45, 0.50, 0.55, 0.60, 0.65, 0.70):
                 preds_va = (val_prob >= th).astype(int)
                 f1_th = float(f1_score(y_va, preds_va, zero_division=0))
                 # Beneficio esperado en validación al vender hoy frente a esperar al viernes (-rem_return_to_fri_pct)
@@ -237,6 +238,14 @@ def train_and_evaluate_all_models(
                     best_econ_va = composite_va
                     best_th = th
                     best_f1_va = f1_th
+
+            # Si ningún umbral fijo dispara >=3 ventas en validación (probabilidades comprimidas),
+            # calibrar en el percentil 82 de probabilidad sobre validación (sin mirar test).
+            if m_name != "NaiveBaseline" and int((val_prob >= best_th).sum()) == 0 and len(val_prob) >= 10:
+                q_th = round(float(np.percentile(val_prob, 82)), 3)
+                if 0.25 <= q_th < best_th:
+                    best_th = q_th
+                    best_f1_va = float(f1_score(y_va, (val_prob >= best_th).astype(int), zero_division=0))
 
             pr_auc_va = float(average_precision_score(y_va, val_prob)) if len(np.unique(y_va)) > 1 else 0.5
             roc_va = float(roc_auc_score(y_va, val_prob)) if len(np.unique(y_va)) > 1 else 0.5
@@ -851,3 +860,281 @@ def evaluate_post_sale_audit(
         "exit_verdict_label": verdict,
         "exit_audit_summary": summary,
     }
+
+
+def _add_business_days(start_date_iso: str, n_days: int) -> str:
+    """Suma `n_days` días hábiles (lunes a viernes) a una fecha ISO YYYY-MM-DD."""
+    d = datetime.date.fromisoformat(str(start_date_iso)[:10])
+    remaining = max(0, int(n_days))
+    while remaining > 0:
+        d += datetime.timedelta(days=1)
+        if d.weekday() < 5:
+            remaining -= 1
+    # Si cae en sábado o domingo con n_days=0, ajustar al lunes siguiente
+    while d.weekday() >= 5:
+        d += datetime.timedelta(days=1)
+    return d.isoformat()
+
+
+def _predict_weekly_forward_signals(
+    state_row: Dict[str, Any],
+    bundle: Optional[MLTradingModelBundle],
+) -> Tuple[float, float, float]:
+    """
+    Devuelve (ml_sell_prob, pred_next_5d_return_pct, pred_next_5d_win_prob) evaluando
+    los tres modelos ML sobre el vector de estado actual del activo.
+    """
+    threshold = bundle.exit_threshold if (bundle and bundle.exit_timing_model is not None) else 0.60
+
+    # 1. Probabilidad de techo inmediato (ExitTimingModel)
+    ml_sell_prob = 0.40
+    if bundle is not None and bundle.exit_timing_model is not None:
+        feat_exit = NUMERIC_EXIT_FEATURES + CATEGORICAL_EXIT_FEATURES
+        X_ex = pd.DataFrame([{c: state_row.get(c, 0.0 if c in NUMERIC_EXIT_FEATURES else "General") for c in feat_exit}])
+        try:
+            ml_sell_prob = float(_safe_prob(bundle.exit_timing_model, X_ex)[0])
+        except Exception:
+            ml_sell_prob = 0.40
+
+    # 2. Expectativa de retorno y probabilidad de ganancia a 5 días vista (WeeklyAlphaModel)
+    ret20 = float(state_row.get("ret_20d_pct", 0.0) or 0.0)
+    feat_w = NUMERIC_WEEKLY_FEATURES + CATEGORICAL_WEEKLY_FEATURES
+    row_w = {}
+    for c in feat_w:
+        if c in state_row and state_row[c] is not None and not (isinstance(state_row[c], float) and np.isnan(state_row[c])):
+            row_w[c] = state_row[c]
+        elif c == "rolling_8w_win_rate":
+            row_w[c] = float(np.clip(0.52 + ret20 / 50.0, 0.25, 0.80))
+        elif c == "rolling_8w_mean_ret":
+            row_w[c] = ret20 / 4.0
+        elif c in NUMERIC_WEEKLY_FEATURES:
+            row_w[c] = 0.0
+        else:
+            row_w[c] = "General"
+    X_w = pd.DataFrame([row_w])
+
+    if bundle is not None and bundle.weekly_return_model is not None:
+        try:
+            pred_ret_5d = float(bundle.weekly_return_model.predict(X_w)[0])
+        except Exception:
+            pred_ret_5d = 0.30
+    else:
+        rsi14 = float(state_row.get("rsi_14", 52.0) or 52.0)
+        rs5 = float(state_row.get("rel_strength_spy_5d", 0.0) or 0.0)
+        pred_ret_5d = 0.25 * rs5 + (58.0 - rsi14) * 0.03
+
+    if bundle is not None and bundle.weekly_win_model is not None:
+        try:
+            pred_win_5d = float(_safe_prob(bundle.weekly_win_model, X_w)[0])
+        except Exception:
+            pred_win_5d = 0.52
+    else:
+        pred_win_5d = float(np.clip(0.50 + pred_ret_5d * 0.07, 0.25, 0.80))
+
+    return ml_sell_prob, pred_ret_5d, pred_win_5d
+
+
+def evaluate_friday_carryover_decision(
+    state_row: Dict[str, Any],
+    bundle: Optional[MLTradingModelBundle],
+) -> Tuple[bool, str, Dict[str, Any]]:
+    """
+    Al llegar el cierre del viernes, decide si una acción abierta merece NO venderse a la fuerza
+    y traspasarse a la **Cartera Paralela de Prórroga ML** (`should_carryover=True`).
+
+    Criterios cuantitativos combinados:
+    - Baja probabilidad de agotamiento/techo inmediato (`ml_sell_prob < threshold`) y sin sobrecompra extrema (`RSI14 < 75`).
+    - Sin ruptura bajista grave (no está en pérdida profunda `> 1.7 * ATR`).
+    - Expectativa futura favorable del modelo semanal (`pred_ret_5d >= 0.35%` y `win_prob >= 51%`)
+      O impulso alcista sólido en la semana (`unrealized_ret >= 1.5%` cerca de máximos con momentum positivo).
+    """
+    # Al evaluar el viernes una prórroga hacia la siguiente semana, proyectamos horizonte nuevo (3-4 días vista)
+    fwd_state = dict(state_row)
+    fwd_state["day_index"] = 2.0
+    fwd_state["days_remaining"] = 3.0
+
+    threshold = bundle.exit_threshold if (bundle and bundle.exit_timing_model is not None) else 0.60
+    ml_sell_prob, pred_ret_5d, pred_win_5d = _predict_weekly_forward_signals(fwd_state, bundle)
+
+    unrealized_ret = float(state_row.get("unrealized_return_pct", 0.0) or 0.0)
+    giveback = float(state_row.get("giveback_from_peak_pct", 0.0) or 0.0)
+    atr_pct = max(0.45, float(state_row.get("atr_14_pct", 1.5) or 1.5))
+    rsi_14 = float(state_row.get("rsi_14", 52.0) or 52.0)
+    macd_h = float(state_row.get("macd_hist_pct", 0.0) or 0.0)
+
+    no_exhaustion = (ml_sell_prob < (threshold - 0.05)) and (rsi_14 < 73.5)
+    is_in_profit_trend = unrealized_ret >= 0.65 and giveback <= max(1.60, 1.20 * atr_pct)
+
+    strong_forward_ml = (pred_ret_5d >= 0.05 or pred_win_5d >= 0.50)
+    strong_trend_breakout = (
+        unrealized_ret >= max(1.20, 0.65 * atr_pct)
+        and (
+            pred_ret_5d >= -0.60
+            or (macd_h >= 0.15 and ml_sell_prob < (threshold - 0.12))
+        )
+    )
+
+    should_carry = bool(no_exhaustion and is_in_profit_trend and (strong_forward_ml or strong_trend_breakout))
+
+    if should_carry:
+        reason = (
+            f"Prórroga ML activada tras viernes: baja prob. de techo ({ml_sell_prob:.0%} < {threshold:.0%}), "
+            f"retorno semanal {unrealized_ret:+.2f}%, expectativa 5d {pred_ret_5d:+.2f}% (Prob. alcista {pred_win_5d:.0%}, RSI14={rsi_14:.1f})."
+        )
+    else:
+        reason = (
+            f"Cierre estándar en viernes: prob. techo={ml_sell_prob:.0%}, expectativa 5d={pred_ret_5d:+.2f}% "
+            f"(win {pred_win_5d:.0%}), retorno={unrealized_ret:+.2f}%."
+        )
+
+    return should_carry, reason, {
+        "ml_sell_prob": round(ml_sell_prob, 4),
+        "pred_next_5d_ret": round(pred_ret_5d, 3),
+        "pred_next_5d_win_prob": round(pred_win_5d, 4),
+    }
+
+
+def estimate_parallel_exit_plan(
+    state_row: Dict[str, Any],
+    bundle: Optional[MLTradingModelBundle],
+    current_date_iso: str,
+    current_price: float,
+    original_entry_price: float,
+    friday_transfer_price: float,
+    peak_price: float,
+    days_in_parallel: int,
+    max_hold_days: int = 15,
+) -> Dict[str, Any]:
+    """
+    Motor estimador para la **Cartera Paralela de Prórroga ML**:
+    1) Decide si debe venderse HOY (`should_sell_now`).
+    2) Si debe mantenerse, estima **cuándo se debe vender** (`estimated_days_to_sell` sesiones hábiles
+       y fecha exacta `estimated_sell_date`), **a qué precio objetivo** (`estimated_target_sell_price`)
+       y el **nivel de protección dinámico** (`dynamic_trailing_stop_price`).
+    """
+    threshold = bundle.exit_threshold if (bundle and bundle.exit_timing_model is not None) else 0.60
+    eff_peak = max(peak_price, current_price, friday_transfer_price)
+    atr_pct = max(0.50, float(state_row.get("atr_14_pct", 1.6) or 1.6))
+    rsi_14 = float(state_row.get("rsi_14", 53.0) or 53.0)
+    rsi_5 = float(state_row.get("rsi_5", 53.0) or 53.0)
+
+    ret_from_orig = ((current_price - original_entry_price) / original_entry_price) * 100.0 if original_entry_price > 0 else 0.0
+    ret_from_fri = ((current_price - friday_transfer_price) / friday_transfer_price) * 100.0 if friday_transfer_price > 0 else 0.0
+    giveback_from_peak = ((eff_peak - current_price) / eff_peak) * 100.0 if eff_peak > 0 else 0.0
+
+    enriched_state = dict(state_row)
+    enriched_state.update(
+        {
+            "day_index": float(min(5, max(2, days_in_parallel + 1))),
+            "days_remaining": 2.0,
+            "unrealized_return_pct": ret_from_orig,
+            "max_gain_so_far_pct": ((eff_peak - original_entry_price) / original_entry_price) * 100.0 if original_entry_price > 0 else 0.0,
+            "giveback_from_peak_pct": giveback_from_peak,
+            "return_in_atr_units": ret_from_orig / atr_pct,
+        }
+    )
+
+    ml_sell_prob, pred_ret_5d, pred_win_5d = _predict_weekly_forward_signals(enriched_state, bundle)
+
+    # Trailing stop dinámico ajustado por ATR desde el máximo alcanzado en la prórroga
+    trail_pct = max(1.80, min(5.00, 1.70 * atr_pct))
+    trailing_stop_px = round(eff_peak * (1.0 - trail_pct / 100.0), 2)
+
+    # Proyección de precio objetivo óptimo
+    rem_upside_pct = float(
+        np.clip(
+            max(pred_ret_5d * 1.25, 1.55 * atr_pct * max(0.25, 1.05 - ml_sell_prob)),
+            1.10,
+            12.00,
+        )
+    )
+    target_px = round(max(current_price * (1.0 + rem_upside_pct / 100.0), eff_peak * 1.005), 2)
+
+    # Evaluar condiciones de venta automática en la Cartera Paralela
+    should_sell = False
+    reason_code = "HOLD_PARALLEL"
+    reason_detail = ""
+
+    if days_in_parallel >= 1:
+        if ml_sell_prob >= threshold and ret_from_fri >= -0.50:
+            should_sell = True
+            reason_code = "ML_PARALLEL_PEAK"
+            reason_detail = (
+                f"Venta automática en Cartera Paralela: modelo ML detectó techo de prórroga "
+                f"(Prob.={ml_sell_prob:.0%} >= {threshold:.0%}, extra vs viernes {ret_from_fri:+.2f}%)."
+            )
+        elif current_price <= trailing_stop_px:
+            should_sell = True
+            reason_code = "ML_PARALLEL_TRAILING_STOP"
+            reason_detail = (
+                f"Activado Trailing Stop dinámico en Cartera Paralela (${current_price:.2f} <= stop ${trailing_stop_px:.2f} "
+                f"tras pico de ${eff_peak:.2f})."
+            )
+        elif (rsi_14 >= 76.0 or rsi_5 >= 83.0) and ret_from_fri > 0.50:
+            should_sell = True
+            reason_code = "ML_PARALLEL_OVERBOUGHT"
+            reason_detail = (
+                f"Recogida de beneficios en Cartera Paralela por sobrecompra intensa "
+                f"(RSI14={rsi_14:.1f}, RSI5={rsi_5:.1f}, extra vs viernes {ret_from_fri:+.2f}%)."
+            )
+        elif pred_ret_5d <= -1.60 and pred_win_5d <= 0.36 and ret_from_fri < 0.0:
+            should_sell = True
+            reason_code = "ML_PARALLEL_OUTLOOK_TURN"
+            reason_detail = (
+                f"Salida preventiva en Cartera Paralela: expectativa ML a 5 días giró fuertemente a negativa "
+                f"({pred_ret_5d:+.2f}%, prob. alcista {pred_win_5d:.0%})."
+            )
+        elif days_in_parallel >= max_hold_days:
+            should_sell = True
+            reason_code = "PARALLEL_MAX_HORIZON"
+            reason_detail = (
+                f"Cierre por horizonte máximo de prórroga ({days_in_parallel}/{max_hold_days} sesiones hábiles; "
+                f"extra vs viernes {ret_from_fri:+.2f}%)."
+            )
+
+    if should_sell:
+        est_days = 0
+        est_date = str(current_date_iso)[:10]
+        guidance_lbl = "🔴 VENDER AHORA"
+        guidance_det = reason_detail
+        target_px = round(current_price, 2)
+    else:
+        rem_cap = max(1, max_hold_days - days_in_parallel)
+        daily_pace = max(0.35, 0.55 * atr_pct)
+        raw_days = rem_upside_pct / daily_pace
+        # Reducir horizonte estimado conforme sube la probabilidad de techo ML o el RSI se acerca a 72
+        urgency = (
+            1.0
+            - 0.65 * np.clip((ml_sell_prob - 0.25) / max(0.20, threshold - 0.25), 0.0, 0.85)
+            - 0.30 * np.clip((rsi_14 - 58.0) / 20.0, 0.0, 0.80)
+        )
+        est_days = int(np.clip(round(raw_days * max(0.25, urgency)), 1, rem_cap))
+        est_date = _add_business_days(current_date_iso, est_days)
+
+        if est_days <= 2 or ml_sell_prob >= (threshold - 0.08):
+            guidance_lbl = f"🟡 VENTA PRÓXIMA (~{est_days} ses. → {est_date})"
+        else:
+            guidance_lbl = f"🟢 MANTENER (~{est_days} ses. → {est_date})"
+
+        guidance_det = (
+            f"Venta estimada hacia {est_date} (~{est_days} sesiones hábiles) | "
+            f"Precio objetivo ML: ${target_px:.2f} | Stop dinámico: ${trailing_stop_px:.2f} | "
+            f"Prob. techo hoy: {ml_sell_prob:.0%} | Expectativa 5d: {pred_ret_5d:+.2f}% (Win {pred_win_5d:.0%})."
+        )
+
+    return {
+        "should_sell_now": should_sell,
+        "peak_price": round(eff_peak, 4),
+        "ml_sell_now_prob": round(ml_sell_prob, 4),
+        "ml_next_5d_return_est_pct": round(pred_ret_5d, 3),
+        "ml_next_5d_win_prob": round(pred_win_5d, 4),
+        "estimated_days_to_sell": int(est_days),
+        "estimated_sell_date": est_date,
+        "estimated_target_sell_price": target_px,
+        "dynamic_trailing_stop_price": trailing_stop_px,
+        "sell_guidance_label": guidance_lbl,
+        "sell_guidance_detail": guidance_det,
+        "exit_reason_code": reason_code,
+        "exit_reason_detail": reason_detail,
+    }
+

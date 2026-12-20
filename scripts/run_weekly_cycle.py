@@ -29,9 +29,11 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from src.db.ml_repository import (
     compute_aggregate_trials_kpis,
+    compute_parallel_portfolio_kpis,
     get_all_weekly_trials_df,
     get_latest_recommendations_df,
     get_ml_model_runs_df,
+    get_parallel_carryover_positions_df,
     get_trial_positions_df,
 )
 from src.export.ml_export import (
@@ -51,9 +53,10 @@ def export_all_saved_reports(db_path: str, reports_dir: Path) -> None:
     positions_df = get_trial_positions_df(db_path=db_path)
     recs_df = get_latest_recommendations_df(db_path=db_path)
     models_df = get_ml_model_runs_df(db_path)
+    parallel_df = get_parallel_carryover_positions_df(db_path=db_path)
     kpis = compute_aggregate_trials_kpis(db_path)
 
-    xlsx_bytes = generate_ml_excel_workbook(trials_df, positions_df, recs_df, models_df, kpis)
+    xlsx_bytes = generate_ml_excel_workbook(trials_df, positions_df, recs_df, models_df, kpis, parallel_df=parallel_df)
     (reports_dir / "historial_pruebas_ml.xlsx").write_bytes(xlsx_bytes)
 
     csv_bytes = generate_ml_csv_report(positions_df, as_bytes=True)
@@ -136,7 +139,10 @@ def main() -> int:
             f"Invertido=${live_trial['invested_usd']:,.2f}"
         )
 
-    print("\n[5/5] 👁️ Ejecutando ciclo de vigilancia automática y exportando informes...")
+    print("\n[5/5] 👁️ Sincronizando cotizaciones del día, vigilando posiciones y exportando informes...")
+    if not run_full_bootstrap:
+        added_today = engine.sync_universe_historical_data(start_date="2024-06-01", refresh_today=True)
+        print(f"      Cotizaciones incrementales actualizadas hoy: {added_today}")
     mon = engine.monitor_active_trials_and_surveillance(use_alpaca_paper=use_paper)
     print(f"      Vigilancia completada: {mon}")
 
@@ -153,11 +159,13 @@ def main() -> int:
         print(f"      Estado envío ({mail_res.method}): {mail_res.message}")
 
     kpis = compute_aggregate_trials_kpis(db_path)
+    p_kpis = compute_parallel_portfolio_kpis(db_path)
     print("\n" + "=" * 78)
     print("📊 RESUMEN CONSOLIDADO:")
     print(f" • Pruebas totales:          {kpis['total_trials']} ({kpis['completed_trials']} completadas, {kpis['active_trials']} activa)")
     print(f" • P&L Neto Auto-Venta ML:   ${kpis['cumulative_pnl_usd']:+,.2f} USD")
     print(f" • Alpha Salida Automática:  ${kpis['ml_exit_alpha_usd']:+,.2f} USD (vs mantener hasta viernes)")
+    print(f" • Cartera Paralela:         {p_kpis['active_holding']} abierta(s) / {p_kpis['total_carried']} total | Extra vs Viernes: ${p_kpis['extra_pnl_vs_friday_usd']:+,.2f} USD")
     print(f" • Precisión Ventas ML:      {kpis['exit_accuracy_pct']:.1f}% momentos acertados en vigilancia post-venta")
     print(f" • Informes guardados en:    {reports_dir}")
     print("=" * 78)
